@@ -236,17 +236,20 @@ No és només documentació: està al codi.
 
 - **Dia de partit**: els minuts de cada jugadora per trams i com ha anat el
   partit.
-- **Dia d'entrenament**: com ha anat, si s'ha complert l'objectiu i un
-  comentari.
 
-Les dues pantalles **reomplen el que ja hi hagi desat** d'aquell dia i equip,
+**Els entrenaments no els entra l'entrenador.** A promoció la càrrega
+d'entrenament la posen les jugadores, amb el tipus de sessió que trien al
+formulari de després. Per això el bloc d'avui del panell només surt el cap de
+setmana ("Heu jugat avui?"). L'Apps Script encara té l'acció per desar
+entrenaments i `getPanell` encara en torna; no fa mal i no cal tocar-lo.
+
+La pantalla de partit **reomple el que ja hi hagi desat** d'aquell dia i equip,
 perquè es pugui corregir sense tornar a començar. Canviant de dia o d'equip
-es buiden.
+es buida.
 
 El **director** ho veu tot junt a **Resum de sessions**: per equip, la graella
-de minuts dels últims partits i, a sota, els entrenaments amb la data, com va
-anar, si es va complir l'objectiu, el comentari i qui el va escriure. Les dues
-llistes van **del més nou al més antic**: el que interessa és l'última sessió,
+de minuts dels últims partits i els comentaris de cada partit. Les llistes
+van **del més nou al més antic**: el que interessa és l'última sessió,
 no la primera de la temporada. Les columnes de la graella de minuts sí que van
 en ordre de calendari, d'esquerra a dreta.
 

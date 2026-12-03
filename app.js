@@ -72,7 +72,7 @@ const DIES_CURT = ['dl', 'dm', 'dc', 'dj', 'dv', 'ds', 'dg'];
 /* La versio que s'esta executant. Ha de coincidir amb VERSIO del
    service-worker.js: es l'unica manera de saber, des del telefon, si l'app
    ja s'ha refrescat. */
-const VERSIO_APP = 'v1';
+const VERSIO_APP = 'v2';
 
 const CLAUS = {
   /* Prefix propi: l'app de rendiment viu al mateix domini
@@ -464,7 +464,7 @@ function obreApp(hash) {
   ruta();
 }
 
-const VISTES_STAFF = ['panell', 'fitxa', 'partit-staff', 'entreno-staff', 'resum-partits',
+const VISTES_STAFF = ['panell', 'fitxa', 'partit-staff', 'resum-partits',
                       'alerta'];
 
 function ruta() {
@@ -492,7 +492,6 @@ function ruta() {
   else if (r.vista === 'panell') pintaPanell();
   else if (r.vista === 'fitxa') pintaFitxa(r.id);
   else if (r.vista === 'partit-staff') pintaPartitStaff();
-  else if (r.vista === 'entreno-staff') pintaEntrenoStaff();
   else if (r.vista === 'resum-partits') pintaResumPartits();
   else if (r.vista === 'alerta') pintaAlertaStaff(r.id);
   else pintaInici();
@@ -1501,37 +1500,19 @@ function blocAvuiPanell() {
   // Si s'esta mirant una setmana passada, aixo no hi pinta res.
   if ((panell.dies || []).indexOf(avui) === -1) return '';
 
-  /* A promocio no es planifica: l'entrenador nomes diu com ha anat la
-     sessio (i, si cal, els minuts del partit). La carrega la posen les
-     jugadores, amb el tipus de sessio que trien en acabar. */
-  const ent = (panell.entrenaments || {})[avui] || null;
+  /* A promocio l'entrenador no entra els entrenaments: la carrega la
+     posen les jugadores, amb el tipus de sessio que trien en acabar. El
+     que si li toca es el partit, i per aixo el bloc nomes surt el cap de
+     setmana. */
   const dia = diaCurt(avui);
-  const capDeSetmana = dia === 'ds' || dia === 'dg';
-  const capcalera = '<div class="qd">' + esc(diaCurt(avui)) + ' ' + esc(formatDia(avui)) + '</div>';
+  if (dia !== 'ds' && dia !== 'dg') return '';
 
-  if (capDeSetmana) {
-    return '<div class="avui calma">' + capcalera +
-      '<div class="que">Heu jugat avui?</div>' +
-      '<div class="det">Si hi ha hagut partit, entra els minuts de cada jugadora. ' +
-        'Si no, no has de fer res.</div>' +
-      '<button type="button" class="btn secundari" id="avui-partit">Entrar el partit</button>' +
-    '</div>';
-  }
-
-  if (ent) {
-    return '<div class="avui fet">' + capcalera +
-      '<div class="que">Entrenament d&rsquo;avui desat</div>' +
-      '<div class="det">Si cal, el pots corregir.</div>' +
-      '<button type="button" class="despres" id="avui-boto">Tornar-lo a obrir &rarr;</button>' +
-    '</div>';
-  }
-
-  return '<div class="avui calma">' + capcalera +
-    '<div class="que">Com ha anat l&rsquo;entrenament?</div>' +
-    '<div class="det">En acabar, digues com ha anat i si s&rsquo;ha complert l&rsquo;objectiu. ' +
-      'Si era dia de descans, no has de fer res.</div>' +
-    '<button type="button" class="btn secundari" id="avui-boto">' +
-      'Entrar l&rsquo;entrenament d&rsquo;avui</button>' +
+  return '<div class="avui calma">' +
+    '<div class="qd">' + esc(dia) + ' ' + esc(formatDia(avui)) + '</div>' +
+    '<div class="que">Heu jugat avui?</div>' +
+    '<div class="det">Si hi ha hagut partit, entra els minuts de cada jugadora. ' +
+      'Si no, no has de fer res.</div>' +
+    '<button type="button" class="btn secundari" id="avui-partit">Entrar el partit</button>' +
   '</div>';
 }
 
@@ -1712,14 +1693,12 @@ function pintaPanellNou() {
     '<details class="plegable" style="margin-bottom:14px">' +
       '<summary><span class="eyebrow">M&eacute;s</span>' +
         '<span class="quantes">' +
-          (c.sense.length ? c.sense.length + ' sense resposta' : 'entrenament, partit…') +
+          (c.sense.length ? c.sense.length + ' sense resposta' : 'partit, setmana…') +
         '</span></summary>' +
       '<div class="mes-llista">' +
-        // L'entrenament i el dia de partit son de qui es a la pista.
+        // El dia de partit es de qui es a la pista.
         (esDirector() ? ''
-          : '<button type="button" class="enll" id="mes-entreno">' +
-              '<span class="ic">&#128197;</span> Dia d&rsquo;entrenament</button>' +
-            '<button type="button" class="enll" id="mes-partit">' +
+          : '<button type="button" class="enll" id="mes-partit">' +
               '<span class="ic">&#127936;</span> Dia de partit</button>') +
         (esDirector()
           ? '<button type="button" class="enll" id="mes-resum">' +
@@ -1750,9 +1729,7 @@ function pintaPanellNou() {
       $('#mes-ullada').classList.add('amagat');
     });
   }
-  if ($('#avui-boto')) $('#avui-boto').addEventListener('click', () => ves('#/entreno-staff'));
   if ($('#avui-partit')) $('#avui-partit').addEventListener('click', () => ves('#/partit-staff'));
-  if ($('#mes-entreno')) $('#mes-entreno').addEventListener('click', () => ves('#/entreno-staff'));
   if ($('#mes-partit')) $('#mes-partit').addEventListener('click', () => ves('#/partit-staff'));
   if ($('#mes-resum')) $('#mes-resum').addEventListener('click', () => { resum = null; ves('#/resum-partits'); });
   if ($('#surt-staff')) $('#surt-staff').addEventListener('click', surtDeTot);
@@ -2286,134 +2263,6 @@ async function desaPartitStaff() {
   }
 }
 
-/* ---- Dia d'entrenament ---- */
-
-/**
- * Omple el que ja estigui desat d'aquell dia SENSE trepitjar el que
- * l'entrenador hagi comencat a triar mentre arribava la resposta.
- */
-function aplicaEntrenoDesat(s) {
-  if (!s) return;
-  if (s.valoracio && !$('[data-escala="valoracio-entreno"] button[aria-pressed="true"]')) {
-    const b = $('[data-escala="valoracio-entreno"] button[data-valor="' + s.valoracio + '"]');
-    if (b) b.setAttribute('aria-pressed', 'true');
-  }
-  if (s.te_objectiu && !$('#objectiu button[aria-pressed="true"]')) {
-    const b = $('#objectiu button[data-valor="' + (s.objectiu ? 'si' : 'no') + '"]');
-    if (b) b.setAttribute('aria-pressed', 'true');
-  }
-  if (s.comentari && !$('#comentari').value) $('#comentari').value = s.comentari;
-
-  const avis = $('#avis-entreno');
-  if (avis) {
-    avis.textContent = 'Aquest dia ja estava desat: si deses, s\'actualitza.';
-    avis.style.color = 'var(--avis)';
-  }
-}
-
-async function carregaEntreno() {
-  const avis = $('#avis-entreno');
-  if (avis) { avis.textContent = ''; }
-  try {
-    const res = await api('getSessio', {
-      data: $('#data-sessio').value || avuiISO(),
-      equip: equipTriatALaPantalla(),
-      tipus: 'entrenament'
-    }, 3);
-    if (!res || !res.ok) throw new Error((res && res.error) || 'Error');
-    if (rutaActual().vista !== 'entreno-staff') return;   // ja no hi som
-    aplicaEntrenoDesat(res.data.sessio);
-  } catch (e) {
-    if (avis) {
-      avis.textContent = 'No s\'ha pogut mirar si ja hi havia res desat.';
-      avis.style.color = 'var(--pink)';
-    }
-  }
-}
-
-function pintaEntrenoStaff() {
-  if (!esStaff()) { ves('#/inici'); return; }
-  $('#titol').textContent = 'Dia d\'entrenament';
-
-  const equips = elsMeusEquips();
-  if (!equips.length) {
-    $('#contingut').innerHTML = '<p class="buit">No tens cap equip assignat.</p>';
-    return;
-  }
-  const equip = equipPanell && equips.indexOf(equipPanell) !== -1 ? equipPanell : equips[0];
-
-  $('#contingut').innerHTML =
-    blocDataIEquip(equips, equip, avuiISO()) +
-    '<div class="card">' +
-      blocEscala('valoracio-entreno', 'Com ha anat l\'entrenament?', ESC_COM_HA_ANAT) +
-      '<div class="pregunta" style="margin-bottom:0">' +
-        '<div class="q">S\'ha complert l\'objectiu?</div>' +
-        '<div class="sino" id="objectiu">' +
-          '<button type="button" data-valor="no" aria-pressed="false">No</button>' +
-          '<button type="button" data-valor="si" aria-pressed="false">Sí</button>' +
-        '</div>' +
-      '</div>' +
-    '</div>' +
-    blocComentari('Com ha anat? (opcional)') +
-    '<button class="btn" id="desa-entreno">Desar l\'entrenament</button>' +
-    '<p class="meta" id="avis-entreno" style="text-align:center;margin-top:9px;min-height:18px"></p>';
-
-  $$('#equip-sessio .chip').forEach((b) => b.addEventListener('click', () => {
-    $$('#equip-sessio .chip').forEach((x) => x.setAttribute('aria-pressed', 'false'));
-    b.setAttribute('aria-pressed', 'true');
-  }));
-  enganxaUnicaTria('[data-escala="valoracio-entreno"]');
-  enganxaUnicaTria('#objectiu');
-  carregaEntreno();
-
-  // Canviant d'equip o de dia, el que hi havia triat ja no val.
-  const altreDia = () => {
-    $$('[data-escala="valoracio-entreno"] button').forEach((b) => b.setAttribute('aria-pressed', 'false'));
-    $$('#objectiu button').forEach((b) => b.setAttribute('aria-pressed', 'false'));
-    $('#comentari').value = '';
-    carregaEntreno();
-  };
-  $$('#equip-sessio .chip').forEach((b) => b.addEventListener('click', altreDia));
-  $('#data-sessio').addEventListener('change', altreDia);
-
-  $('#desa-entreno').addEventListener('click', async () => {
-    const boto = $('#desa-entreno');
-    const valoracio = triat('[data-escala="valoracio-entreno"]');
-    const objBoto = $('#objectiu button[aria-pressed="true"]');
-    if (!valoracio) { avisa('Digues com ha anat l\'entrenament', true); return; }
-
-    boto.disabled = true;
-    boto.textContent = 'Desant…';
-    try {
-      await api('saveSessio', { payload: {
-        data: $('#data-sessio').value || avuiISO(),
-        equip: equipTriatALaPantalla(),
-        tipus: 'entrenament',
-        valoracio: valoracio,
-        objectiu: objBoto ? objBoto.getAttribute('data-valor') === 'si' : '',
-        comentari: $('#comentari').value.trim()
-      } }, 3);
-      avisa('Entrenament desat');
-      ves('#/panell');
-    } catch (e) {
-      avisa('No s\'ha pogut desar (' + String(e && e.message ? e.message : e) + ')', true);
-    } finally {
-      boto.disabled = false;
-      boto.textContent = 'Desar l\'entrenament';
-    }
-  });
-}
-
-
-/* ──────────────────────────────────────────────────────────────────
-   14. RESUM DE PARTITS
-   ────────────────────────────────────────────────────────────────── *
-   Qui juga i quants minuts, partit a partit. Sense rival ni resultat a
-   posta: això va de repartiment de minuts, no de classificació.          */
-
-let resum = null;
-let equipResum = '';
-
 function colorMinuts(m, max) {
   const p = max > 0 ? m / max : 0;
   return "background:rgba(255,45,120," + (0.16 + p * 0.64).toFixed(2) + ");";
@@ -2636,7 +2485,7 @@ async function arrenca() {
   $('#form-codi').addEventListener('submit', entraAmbCodi);
   $('#enrere').addEventListener('click', () => {
     const r = rutaActual();
-    if (r.vista === 'fitxa' || r.vista === 'partit-staff' || r.vista === 'entreno-staff') ves('#/panell');
+    if (r.vista === 'fitxa' || r.vista === 'partit-staff') ves('#/panell');
     else if (r.vista === 'alerta') ves('#/panell');
     else if (['abans', 'despres', 'partit', 'resum'].indexOf(r.vista) !== -1) ves('#/inici');
     else if (history.length > 1) history.back();
