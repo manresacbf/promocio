@@ -1,0 +1,2101 @@
+/**
+ * Backend de l'app "Promoció MCBF" (equips de promoció del Manresa CBF).
+ *
+ * Es una copia de l'app de carregues de rendiment, sense la planificacio
+ * amb exercicis. Full i desplegament PROPIS: les dades no es barregen.
+ *
+ * COM POSAR-HO EN MARXA
+ * ---------------------
+ * 1) Crea un Google Sheet nou i anomena'l  Càrregues Promoció MCBF.
+ * 2) Extensions -> Apps Script. Esborra el que hi hagi i enganxa aquest
+ *    fitxer sencer. Desa.
+ * 3) Tria la funcio "setup" i clica ▶ Executar. Crea les 3 pestanyes amb
+ *    les capçaleres correctes i la configuracio inicial.
+ * 4) Omple la pestanya Jugadores (nom, dorsal, equip, activa = SI) i,
+ *    a Config, canvia el pin_staff i els dies d'entrenament.
+ * 5) Desplega -> Nou desplegament -> "Aplicacio web":
+ *       Executa com:  Jo (el teu compte)
+ *       Qui hi te acces:  Qualsevol persona
+ *    Copia la URL que acaba en /exec i enganxa-la a CONFIG.API_URL
+ *    dins d'index.html.
+ *
+ * SI DESPRES CANVIES AQUEST CODI: Desplega -> Gestiona desplegaments ->
+ * llapis -> Versio: Nova versio -> Desplega. La URL /exec no canvia.
+ *
+ * PRIVACITAT (§9 de les instruccions, aplicada aqui, no nomes al paper)
+ * --------------------------------------------------------------------
+ * - Les dades d'estat i de dolor NOMES surten d'aqui amb pin_staff
+ *   correcte. No hi ha cap accio que, donat un id de jugadora, retorni
+ *   el seu historic sense PIN.
+ * - getJugadores nomes retorna nom, dorsal i equip: cap dada de salut.
+ * - saveRegistre no retorna res d'altres jugadores, nomes la carrega
+ *   calculada del registre que acaba de desar.
+ */
+
+/* ------------------------------------------------------------------ *
+ *  Esquema                                                            *
+ * ------------------------------------------------------------------ */
+
+var FULLS = {
+  jugadores: {
+    nom: 'Jugadores',
+    clau: 'id',
+    // 'codi' es amb que entra la jugadora a l'app. Ha de ser unic a tot el
+    // club, tambe respecte dels codis de l'staff: vegeu entrar_().
+    capcalera: ['id', 'nom', 'dorsal', 'equip', 'activa', 'codi'],
+    text: ['id', 'dorsal', 'codi']
+  },
+  registres: {
+    nom: 'Registres',
+    // La clau real d'un registre no es l'id sino el trio jugadora+dia+moment:
+    // vegeu desaRegistre_(). L'id nomes identifica l'enviament del mobil.
+    clau: 'id',
+    // nom_jugadora es nomes per poder llegir el full amb ulls humans: qui mana
+    // es id_jugadora. Si canvia un nom a Jugadores, les files velles conserven
+    // el que hi havia el dia que es van escriure.
+    // moment: 'abans' | 'despres' | 'partit' | 'baixa'.
+    // 'baixa' es el dia que la jugadora diu que no entrena. El motiu diu per
+    // que ('lesio', 'malaltia', 'altres') o que ja torna ('alta'). Una baixa
+    // dura fins que torna a registrar un entrenament o fins que la tanca.
+    // valoracio (1-5) es la cara de "com ha anat": nomes a despres i partit.
+    // duresa es guarda SEMPRE en escala 0-10, encara que la jugadora triï
+    // entre cinc cares, perque les setmanes velles i les noves es puguin
+    // comparar: la carrega es duresa x minuts i canviar l'escala la partiria.
+    capcalera: ['id', 'id_jugadora', 'nom_jugadora', 'data', 'moment', 'son', 'fatiga', 'anim',
+                'te_molestia', 'zona_molestia', 'dolor', 'limita', 'valoracio', 'duresa',
+                'tipus_sessio', 'minuts', 'carrega', 'comentari', 'motiu', 'timestamp'],
+    text: ['id', 'id_jugadora', 'data', 'moment', 'te_molestia', 'limita', 'tipus_sessio',
+           'motiu', 'timestamp']
+  },
+  usuaris: {
+    nom: 'Usuaris',
+    clau: 'pin',
+    // rol: 'director' (ho veu tot) o 'entrenador' (nomes els seus equips).
+    // equips: llista separada per comes. Un entrenador sense equips no veu
+    // res: val mes que es quedi curt que no pas que ho obri tot per error.
+    capcalera: ['pin', 'nom', 'rol', 'equips'],
+    text: ['pin', 'equips']
+  },
+  // Una fila per partit o entrenament, escrita per l'entrenador.
+  sessions: {
+    nom: 'Sessions',
+    clau: 'id',
+    // La carrega no surt d'aqui: la posen les jugadores (duresa x minuts
+    // del tipus de sessio). Aixo es com ha anat, segons l'entrenador.
+    capcalera: ['id', 'data', 'equip', 'tipus', 'responsable', 'valoracio',
+                'objectiu', 'comentari', 'timestamp'],
+    text: ['id', 'data', 'tipus', 'objectiu', 'timestamp']
+  },
+
+  /* Que s'ha decidit fer amb l'alerta d'una jugadora. Una fila per
+     decisio: qui se n'ocupa, qui ho ha dit i quan. No es modifica mai cap
+     fila; si cal canviar de parer, se'n posa una de nova i mana la mes
+     recent. Aixi queda el rastre de tot el que s'ha anat fent. */
+  alertes: {
+    nom: 'Alertes',
+    clau: 'id',
+    capcalera: ['id', 'data', 'id_jugadora', 'nom_jugadora', 'equip',
+                'opcio', 'qui', 'nota', 'senyals', 'timestamp'],
+    text: ['id', 'data', 'id_jugadora', 'opcio', 'timestamp']
+  },
+
+  // Una fila per jugadora i partit: els minuts que ha jugat.
+  minuts: {
+    nom: 'Minuts',
+    clau: 'id',
+    capcalera: ['id', 'data', 'equip', 'id_jugadora', 'nom_jugadora',
+                'minuts', 'tram', 'timestamp'],
+    text: ['id', 'data', 'id_jugadora', 'tram', 'timestamp']
+  },
+  config: {
+    nom: 'Config',
+    clau: 'clau',
+    capcalera: ['clau', 'valor'],
+    text: ['clau', 'valor']
+  }
+};
+
+/* Trams de minuts que tria l'entrenador. Es guarda el tram tal com el tria
+   i, per calcular la carrega, el punt mig del tram. */
+var TRAMS_MINUTS = [
+  { tram: '1-5',   minuts: 3 },
+  { tram: '6-10',  minuts: 8 },
+  { tram: '11-15', minuts: 13 },
+  { tram: '16-20', minuts: 18 },
+  { tram: '21-25', minuts: 23 },
+  { tram: '26-30', minuts: 28 },
+  { tram: '31-35', minuts: 33 },
+  { tram: '36-40', minuts: 38 }
+];
+
+function minutsDelTram_(tram) {
+  var t = text_(tram);
+  for (var i = 0; i < TRAMS_MINUTS.length; i++) {
+    if (TRAMS_MINUTS[i].tram === t) return TRAMS_MINUTS[i].minuts;
+  }
+  return '';
+}
+
+var CONFIG_INICIAL = [
+  ['pin_staff', ''],
+  ['equips', 'Junior 1, Junior 2, Cadet 1, Cadet 2, Cadet 3, Infantil, Pre-infantil'],
+  ['llindar_carrega', '1,3'],
+  // Dies que es considera que toca entrenar. Serveixen per saber quantes
+  // respostes s'esperen i, per tant, per calcular el compliment.
+  ['dies_recordatori', 'dl,dc,dv'],
+  ['minuts_defecte', '75'],
+  // Els tres tipus de sessio de promocio i els minuts que val cadascun.
+  // Es toca aqui, no al codi.
+  ['tipus_sessio', 'Pista:75, Físic + pista:110, Doble sessió:130'],
+
+  /* On van els correus de "Parlar-ho amb el coordinador": l'adreca del
+     coordinador de promocio. Mentre sigui buida, la decisio es desa igual
+     i l'app avisa l'entrenador que el correu no ha sortit. */
+  ['mail_coordinador', ''],
+
+  /* Dies que una decisio sobre una alerta segueix comptant. Passat aquest
+     temps, si la jugadora torna a tenir senyals es tracta com una cosa
+     nova i no pas com la de fa un mes. Catorze es un punt de partida, no
+     una veritat: es canvia aqui. */
+  ['dies_alerta_oberta', '14'],
+
+  /* De quina adreca surten els correus, i amb quin nom.
+     NO n'hi ha prou d'escriure-la aqui: aquesta adreca ha de ser un
+     "send mail as" verificat del compte de Google que executa l'script.
+     Executa provaRemitent() per saber quines hi ha disponibles i si
+     aquesta val. Si es deixa buida, surten de l'adreca del compte. */
+  ['mail_remitent', ''],
+  ['nom_remitent', 'Promoció MCBF'],
+
+  /* A on han de contestar. Mentre el remitent no pugui ser l'adreca del
+     club, aixo es el que fa que una resposta vagi a parar al lloc bo en
+     comptes de a la bustia personal de qui te l'script. */
+  ['mail_respondre_a', ''],
+
+  /* El telefon del coordinador, per poder-li obrir un WhatsApp amb l'avis
+     ja escrit. Amb prefix de pais i sense cap espai ni el signe +: per
+     exemple 34600112233. Si es deixa buit, el boto no surt.
+     NOMES es un numero, d'un adult que ho autoritza: no te res a veure amb
+     posar al full els telefons de les jugadores, que es una altra decisio. */
+  ['tel_coordinador', '']
+];
+
+var DIES_CODI = ['dg', 'dl', 'dm', 'dc', 'dj', 'dv', 'ds'];   // getUTCDay(): 0=diumenge
+
+/* Sessions registrades que calen cada setmana per fiar-se de la ratio.
+   Ha de coincidir amb el mateix valor de l'informe de l'equip tecnic. */
+var MIN_SESSIONS_RATIO = 3;
+
+var MAX_ERRADES = 8;
+var FINESTRA_MS = 5 * 60 * 1000;
+
+/* ------------------------------------------------------------------ *
+ *  Preparacio del full                                                *
+ * ------------------------------------------------------------------ */
+
+function setup() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  Object.keys(FULLS).forEach(function (clau) {
+    var def = FULLS[clau];
+    var sh = ss.getSheetByName(def.nom) || ss.insertSheet(def.nom);
+    if (String(sh.getRange(1, 1).getValue() || '').trim() === '') {
+      sh.getRange(1, 1, 1, def.capcalera.length).setValues([def.capcalera]);
+      sh.getRange(1, 1, 1, def.capcalera.length).setFontWeight('bold');
+      sh.setFrozenRows(1);
+    }
+    var caps = capcalera_(sh);
+
+    // Columnes noves d'una versio posterior: s'afegeixen al final, sense
+    // moure res del que ja hi ha. L'ordre no importa, el codi hi accedeix
+    // sempre pel nom de la capcalera.
+    var falten = def.capcalera.filter(function (c) { return caps.indexOf(c) === -1; });
+    if (falten.length && caps.length) {
+      var nova = sh.getRange(1, caps.length + 1, 1, falten.length);
+      nova.setValues([falten]);
+      nova.setFontWeight('bold');
+      caps = capcalera_(sh);
+    }
+
+    (def.text || []).forEach(function (nomCol) {
+      var i = caps.indexOf(nomCol);
+      if (i !== -1) sh.getRange(2, i + 1, sh.getMaxRows() - 1, 1).setNumberFormat('@');
+    });
+  });
+
+  var conf = ss.getSheetByName(FULLS.config.nom);
+  var existents = files_('config').map(function (f) { return String(f.clau || '').trim(); });
+  var afegir = CONFIG_INICIAL.filter(function (c) { return existents.indexOf(c[0]) === -1; });
+  if (afegir.length) conf.getRange(conf.getLastRow() + 1, 1, afegir.length, 2).setValues(afegir);
+
+  var noms = omplirNomsJugadores_();
+  var codis = generaCodis_();
+  var repetits = codisRepetits_();
+
+  ss.toast('Pestanyes preparades' + (noms ? ' · ' + noms + ' noms omplerts' : '') +
+           (codis ? ' · ' + codis + ' codis de jugadora generats' : '') +
+           (repetits.length ? ' · ATENCIO: ' + repetits.length + ' codis repetits' : '') +
+           '. Omple Jugadores i Usuaris.', 'Promoció MCBF', 10);
+
+  /* El toast se'n va sol i aixo no es pot passar per alt: dos codis iguals
+     voldrien dir que una persona entra com una altra. */
+  if (repetits.length) {
+    var avis = 'Hi ha ' + repetits.length +
+      (repetits.length === 1 ? ' codi repetit:' : ' codis repetits:') +
+      '\n\n' + repetits.join('\n') +
+      '\n\nMentre siguin iguals, qui entri amb aquest codi entrara com la primera ' +
+      'de la llista. Canvia\'ls a la columna "codi" de Jugadores, o al "pin" ' +
+      'd\'Usuaris.';
+    Logger.log(avis);
+    try {
+      var ui = SpreadsheetApp.getUi();
+      ui.alert('Promoció MCBF', avis, ui.ButtonSet.OK);
+    } catch (err) {
+      /* Segons d'on s'executi setup() no hi ha finestra on ensenyar-ho; al
+         registre d'execucions hi es igualment. */
+    }
+  }
+}
+
+
+
+/**
+ * Posa el nom a les files de Registres que encara no en tinguin. S'executa
+ * dins de setup(), aixi que tornar-lo a executar es sempre segur: nomes toca
+ * les caselles buides.
+ */
+function omplirNomsJugadores_() {
+  var sh = full_('registres');
+  var ultima = sh.getLastRow();
+  if (ultima < 2) return 0;
+
+  var caps = capcalera_(sh);
+  var iJ = caps.indexOf('id_jugadora'), iN = caps.indexOf('nom_jugadora');
+  if (iJ === -1 || iN === -1) return 0;
+
+  var noms = {};
+  jugadores_('', false).forEach(function (j) { noms[j.id] = j.nom; });
+
+  var rang = sh.getRange(2, 1, ultima - 1, caps.length);
+  var dades = rang.getValues();
+  var canviats = 0;
+  dades.forEach(function (fila) {
+    if (text_(fila[iN])) return;
+    var nom = noms[text_(fila[iJ])];
+    if (nom) { fila[iN] = nom; canviats++; }
+  });
+  if (canviats) rang.setValues(dades);
+  return canviats;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Utilitats de full                                                  *
+ * ------------------------------------------------------------------ */
+
+function full_(clau) {
+  var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(FULLS[clau].nom);
+  if (!sh) throw new Error('Falta la pestanya "' + FULLS[clau].nom + '". Executa setup().');
+  return sh;
+}
+
+function capcalera_(sh) {
+  var n = sh.getLastColumn();
+  if (!n) return [];
+  return sh.getRange(1, 1, 1, n).getValues()[0].map(function (v) { return String(v || '').trim(); });
+}
+
+function files_(clau) {
+  var sh = full_(clau);
+  if (sh.getLastRow() < 2) return [];
+  var caps = capcalera_(sh);
+  return sh.getRange(2, 1, sh.getLastRow() - 1, caps.length).getValues().map(function (fila) {
+    var o = {};
+    caps.forEach(function (nom, i) { if (nom) o[nom] = fila[i]; });
+    return o;
+  });
+}
+
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function text_(v) { return String(v === undefined || v === null ? '' : v).trim(); }
+
+/* Els codis son lletres i numeros en minuscula ("as2u13"). Es comparen
+   sempre passats per aqui: si al full hi ha "CBU13" i ella escriu "cbu13",
+   ha d'entrar igual. */
+function clauCodi_(v) { return text_(v).toLowerCase(); }
+
+function num_(v) {
+  if (v === '' || v === null || v === undefined) return '';
+  var n = Number(String(v).replace(',', '.'));
+  return isNaN(n) ? '' : n;
+}
+
+function esSi_(v) {
+  var s = text_(v).toUpperCase();
+  return v === true || s === 'SI' || s === 'SÍ' || s === 'S' || s === 'TRUE' || s === 'X' || s === '1';
+}
+
+function siNo_(v) { return esSi_(v) ? 'SI' : 'NO'; }
+
+function llista_(v) {
+  return text_(v).split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s; });
+}
+
+/** Data com a 'YYYY-MM-DD', vingui com vingui del full. */
+function dataISO_(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, 'UTC', 'yyyy-MM-dd');
+  var s = text_(v);
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  if (/^\d{1,2}[\/-]\d{1,2}[\/-]\d{4}$/.test(s)) {
+    var p = s.split(/[\/-]/);
+    return p[2] + '-' + ('0' + p[1]).slice(-2) + '-' + ('0' + p[0]).slice(-2);
+  }
+  return s;
+}
+
+/** Suma dies a una data ISO, sempre en UTC per no dependre de l'horari d'estiu. */
+function sumaDies_(iso, n) {
+  var p = iso.split('-');
+  var d = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])));
+  d.setUTCDate(d.getUTCDate() + n);
+  return Utilities.formatDate(d, 'UTC', 'yyyy-MM-dd');
+}
+
+function codiDia_(iso) {
+  var p = iso.split('-');
+  var d = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])));
+  return DIES_CODI[d.getUTCDay()];
+}
+
+function avuiISO_() {
+  return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+}
+
+/* ------------------------------------------------------------------ *
+ *  Configuracio i PIN                                                 *
+ * ------------------------------------------------------------------ */
+
+var _confCache = null;   // una sola lectura de Config per execucio
+
+function configuracio_() {
+  if (_confCache) return _confCache;
+  var c = {};
+  files_('config').forEach(function (f) {
+    var k = text_(f.clau);
+    if (k) c[k] = text_(f.valor);
+  });
+  _confCache = c;
+  return c;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Entrar amb codi                                                    *
+ * ------------------------------------------------------------------ */
+
+/**
+ * Un sol codi per a tothom. Es mira primer a Jugadores i despres a Usuaris,
+ * i el full decideix quina pantalla obre l'app. Aixi ningu pot enviar dades
+ * fent-se passar per una altra: escriure demana el codi de qui escriu.
+ *
+ * Retorna { ok:true, data:{ tipus, ... } } o { ok:false, error:'CODI' }.
+ */
+function entrar_(codi) {
+  var props = PropertiesService.getScriptProperties();
+  var fins = Number(props.getProperty('bloqueig_fins') || 0);
+  if (fins && Date.now() < fins) {
+    return json_({ ok: false, error: 'Massa intents. Torna-ho a provar en uns minuts.' });
+  }
+
+  codi = clauCodi_(codi);
+  var trobat = null;
+
+  if (codi) {
+    var jug = jugadores_('', true).filter(function (j) { return clauCodi_(j.codi) === codi; })[0];
+    if (jug) {
+      trobat = {
+        tipus: 'jugadora',
+        jugadora: { id: jug.id, nom: jug.nom, dorsal: jug.dorsal, equip: jug.equip },
+        tipus_sessio: tipusDeSessio_(),
+        trams: TRAMS_MINUTS
+      };
+    } else {
+      var u = usuariPerCodi_(codi);
+      if (u) {
+        trobat = { tipus: u.rol, usuari: u, trams: TRAMS_MINUTS };
+      }
+    }
+  }
+
+  if (trobat) {
+    props.deleteProperty('errades');
+    props.deleteProperty('errades_des_de');
+    props.deleteProperty('bloqueig_fins');
+    return json_({ ok: true, data: trobat });
+  }
+
+  var desDe = Number(props.getProperty('errades_des_de') || 0);
+  var n = Number(props.getProperty('errades') || 0);
+  if (!desDe || Date.now() - desDe > FINESTRA_MS) { desDe = Date.now(); n = 0; }
+  n++;
+  props.setProperty('errades_des_de', String(desDe));
+  props.setProperty('errades', String(n));
+  if (n >= MAX_ERRADES) props.setProperty('bloqueig_fins', String(Date.now() + FINESTRA_MS));
+  return json_({ ok: false, error: 'CODI' });
+}
+
+/** L'usuari de l'staff que te aquest codi, o null. */
+function usuariPerCodi_(codi) {
+  /* Un codi buit no es de ningu. Sense aquesta linia, amb el pin_staff
+     buit (o una fila d'Usuaris sense pin) una peticio sense codi entrava
+     com a director i veia les dades de salut de tot el club. */
+  if (!clauCodi_(codi)) return null;
+  var trobat = null;
+  var usuaris = [];
+  try { usuaris = files_('usuaris'); } catch (err) { usuaris = []; }
+  usuaris.forEach(function (u) {
+    if (trobat || clauCodi_(u.pin) !== clauCodi_(codi)) return;
+    var rol = text_(u.rol).toLowerCase();
+    var esEntrenador = rol.indexOf('entrenador') === 0;
+    trobat = {
+      nom: text_(u.nom) || 'Sense nom',
+      rol: esEntrenador ? 'entrenador' : 'director',
+      equips: esEntrenador ? llista_(u.equips) : []
+    };
+  });
+  // El pin_staff de Config segueix valent com a director mentre Usuaris
+  // estigui buida, per no deixar ningu fora.
+  if (!trobat && clauCodi_(codi) === clauCodi_(configuracio_().pin_staff)) {
+    trobat = { nom: 'Cos tecnic', rol: 'director', equips: [] };
+  }
+  return trobat;
+}
+
+/** La jugadora que te aquest codi, o null. Qualsevol escriptura hi passa. */
+function jugadoraPerCodi_(codi) {
+  codi = clauCodi_(codi);
+  if (!codi) return null;
+  return jugadores_('', true).filter(function (j) { return clauCodi_(j.codi) === codi; })[0] || null;
+}
+
+/** Tipus d'entrenament amb els seus minuts, tal com estan a Config. */
+function tipusDeSessio_() {
+  var cru = text_(configuracio_().tipus_sessio);
+  if (!cru) cru = 'Pista:75';
+  return cru.split(',').map(function (t) {
+    var p = t.split(':');
+    return { nom: text_(p[0]), minuts: num_(p[1]) || 0 };
+  }).filter(function (t) { return t.nom && t.minuts; });
+}
+
+function minutsDelTipus_(nom) {
+  nom = text_(nom);
+  var t = tipusDeSessio_().filter(function (x) { return x.nom === nom; })[0];
+  return t ? t.minuts : '';
+}
+
+/**
+ * Dos codis iguals voldrien dir que algu entra fent-se passar per una altra
+ * persona, i ningu se n'assabentaria. Com que ara els codis els escriu una
+ * persona seguint un patro (inicial del nom + inicial del cognom + equip),
+ * xocar es facil: dues "Clara B." del mateix equip donen el mateix codi.
+ *
+ * Retorna una llista de textos, un per cada codi repetit, a punt d'ensenyar.
+ */
+function codisRepetits_() {
+  var qui = {};
+  var apunta = function (codi, nom) {
+    var k = clauCodi_(codi);
+    if (!k) return;
+    if (!qui[k]) qui[k] = [];
+    qui[k].push(nom);
+  };
+
+  jugadores_('', false).forEach(function (j) { apunta(j.codi, j.nom || j.id); });
+  try {
+    files_('usuaris').forEach(function (u) {
+      apunta(u.pin, text_(u.nom) || 'staff sense nom');
+    });
+  } catch (err) { /* encara sense pestanya */ }
+  var pinStaff = configuracio_().pin_staff;
+  if (text_(pinStaff)) apunta(pinStaff, 'pin_staff de Config');
+
+  return Object.keys(qui).filter(function (k) { return qui[k].length > 1; })
+    .sort()
+    .map(function (k) { return k + ' \u2192 ' + qui[k].join(', '); });
+}
+
+/**
+ * Codis de 4 xifres per a les jugadores que encara no en tinguin. No en
+ * repeteix cap, ni dels que ja hi ha ni dels de l'staff: dos codis iguals
+ * voldrien dir que una jugadora entra com una altra persona.
+ */
+function generaCodis_() {
+  var sh = full_('jugadores');
+  var caps = capcalera_(sh);
+  var iCodi = caps.indexOf('codi'), iId = caps.indexOf('id');
+  if (iCodi === -1 || iId === -1 || sh.getLastRow() < 2) return 0;
+
+  var n = sh.getLastRow() - 1;
+  var dades = sh.getRange(2, 1, n, caps.length).getValues();
+
+  var usats = {};
+  try {
+    files_('usuaris').forEach(function (u) { if (text_(u.pin)) usats[clauCodi_(u.pin)] = true; });
+  } catch (err) { /* encara sense pestanya */ }
+  var pinStaff = clauCodi_(configuracio_().pin_staff);
+  if (pinStaff) usats[pinStaff] = true;
+  dades.forEach(function (f) { if (text_(f[iCodi])) usats[clauCodi_(f[iCodi])] = true; });
+
+  var columna = [];
+  var fets = 0;
+  for (var i = 0; i < n; i++) {
+    var actual = text_(dades[i][iCodi]);
+    if (actual || !text_(dades[i][iId])) { columna.push([actual]); continue; }
+    var codi = '';
+    for (var intent = 0; intent < 500 && !codi; intent++) {
+      var prova = String(Math.floor(1000 + Math.random() * 9000));
+      if (!usats[prova]) codi = prova;
+    }
+    if (!codi) { columna.push([actual]); continue; }
+    usats[codi] = true;
+    columna.push([codi]);
+    fets++;
+  }
+  if (fets) sh.getRange(2, iCodi + 1, n, 1).setValues(columna);
+  return fets;
+}
+
+/* ------------------------------------------------------------------ *
+ *  El que escriu l'entrenador                                         *
+ * ------------------------------------------------------------------ */
+
+/** Una fila per partit o entrenament. Clau: data + equip + tipus. */
+function desaSessio_(p, usuari) {
+  var data = dataISO_(p.data);
+  var equip = text_(p.equip);
+  var tipus = text_(p.tipus);
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) return json_({ ok: false, error: 'Data no valida.' });
+  if (tipus !== 'partit' && tipus !== 'entrenament') return json_({ ok: false, error: 'Tipus no valid.' });
+  var permesos = equipsPermesos_(usuari);
+  if (permesos && permesos.indexOf(equip) === -1) {
+    return json_({ ok: false, error: "Aquest equip no es teu." });
+  }
+
+  var sh = full_('sessions');
+  var caps = capcalera_(sh);
+  var fila = {
+    id: text_(p.id) || Utilities.getUuid(),
+    data: data,
+    equip: equip,
+    tipus: tipus,
+    responsable: usuari ? usuari.nom : '',
+    valoracio: num_(p.valoracio),
+    objectiu: tipus === 'entrenament' ? siNo_(p.objectiu) : '',
+    comentari: text_(p.comentari),
+    timestamp: new Date().toISOString()
+  };
+  var valors = caps.map(function (c) { return fila[c] === undefined ? '' : fila[c]; });
+
+  var nFila = trobaPerClaus_(sh, caps, [['data', data], ['equip', equip], ['tipus', tipus]]);
+  if (nFila) sh.getRange(nFila, 1, 1, caps.length).setValues([valors]);
+  else sh.getRange(sh.getLastRow() + 1, 1, 1, caps.length).setValues([valors]);
+
+  return json_({ ok: true, data: { id: fila.id, actualitzat: !!nFila } });
+}
+
+/**
+ * Minuts jugats per cada jugadora en un partit. Despres d'escriure'ls,
+ * recalcula la carrega de les jugadores que ja havien contestat el partit:
+ * la carrega d'un partit surt de creuar la seva duresa amb aquests minuts,
+ * i les dues meitats no arriben alhora.
+ */
+function desaMinuts_(p, usuari) {
+  var data = dataISO_(p.data);
+  var equip = text_(p.equip);
+  var llista = p.minuts || [];
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) return json_({ ok: false, error: 'Data no valida.' });
+  var permesos = equipsPermesos_(usuari);
+  if (permesos && permesos.indexOf(equip) === -1) {
+    return json_({ ok: false, error: "Aquest equip no es teu." });
+  }
+
+  var sh = full_('minuts');
+  var caps = capcalera_(sh);
+  var jugs = {};
+  jugadores_('', false).forEach(function (j) { jugs[j.id] = j; });
+
+  var escrites = 0;
+  llista.forEach(function (m) {
+    var idJ = text_(m.id_jugadora);
+    var tram = text_(m.tram);
+    if (!idJ || !jugs[idJ]) return;
+
+    var fila = {
+      id: text_(m.id) || Utilities.getUuid(),
+      data: data,
+      equip: equip,
+      id_jugadora: idJ,
+      nom_jugadora: jugs[idJ].nom,
+      minuts: tram ? minutsDelTram_(tram) : '',
+      tram: tram,
+      timestamp: new Date().toISOString()
+    };
+    var valors = caps.map(function (c) { return fila[c] === undefined ? '' : fila[c]; });
+    // La clau porta l'equip: una jugadora de dos equips pot jugar dos partits
+    // el mateix dia i cada entrenador ha de poder desar els seus minuts sense
+    // esborrar els de l'altre.
+    var nFila = trobaPerClaus_(sh, caps,
+      [['data', data], ['equip', equip], ['id_jugadora', idJ]]);
+    if (nFila) sh.getRange(nFila, 1, 1, caps.length).setValues([valors]);
+    else sh.getRange(sh.getLastRow() + 1, 1, 1, caps.length).setValues([valors]);
+    escrites++;
+  });
+
+  var recalculades = recalculaCarregaPartit_(data);
+  return json_({ ok: true, data: { escrites: escrites, recalculades: recalculades } });
+}
+
+/** Posa minuts i carrega a les files de partit d'aquell dia. */
+function recalculaCarregaPartit_(data) {
+  var sh = full_('registres');
+  if (sh.getLastRow() < 2) return 0;
+  var caps = capcalera_(sh);
+  var iData = caps.indexOf('data'), iMoment = caps.indexOf('moment'),
+      iJug = caps.indexOf('id_jugadora'), iDuresa = caps.indexOf('duresa'),
+      iMinuts = caps.indexOf('minuts'), iCarrega = caps.indexOf('carrega');
+  if ([iData, iMoment, iJug, iDuresa, iMinuts, iCarrega].indexOf(-1) !== -1) return 0;
+
+  // Suma, no l'ultim que trobi: pot haver jugat amb dos equips el mateix dia.
+  var minutsPerJug = {};
+  files_('minuts').forEach(function (m) {
+    if (dataISO_(m.data) !== data) return;
+    var n = num_(m.minuts);
+    if (n === '') return;
+    var idJ = text_(m.id_jugadora);
+    minutsPerJug[idJ] = (minutsPerJug[idJ] || 0) + n;
+  });
+
+  var rang = sh.getRange(2, 1, sh.getLastRow() - 1, caps.length);
+  var dades = rang.getValues();
+  var canviades = 0;
+  dades.forEach(function (f) {
+    if (dataISO_(f[iData]) !== data || text_(f[iMoment]) !== 'partit') return;
+    var mins = minutsPerJug[text_(f[iJug])];
+    if (mins === undefined || mins === '') return;
+    var duresa = num_(f[iDuresa]);
+    f[iMinuts] = mins;
+    f[iCarrega] = (duresa === '' ? '' : duresa * mins);
+    canviades++;
+  });
+  if (canviades) rang.setValues(dades);
+  return canviades;
+}
+
+/** Numero de fila que compleix totes les parelles columna/valor. */
+function trobaPerClaus_(sh, caps, parelles) {
+  if (sh.getLastRow() < 2) return 0;
+  var dades = sh.getRange(2, 1, sh.getLastRow() - 1, caps.length).getValues();
+  for (var i = 0; i < dades.length; i++) {
+    var totes = true;
+    for (var k = 0; k < parelles.length; k++) {
+      var col = caps.indexOf(parelles[k][0]);
+      if (col === -1) { totes = false; break; }
+      var valor = dades[i][col];
+      var esperat = parelles[k][1];
+      var iguals = (parelles[k][0] === 'data')
+        ? (dataISO_(valor) === esperat)
+        : (text_(valor) === esperat);
+      if (!iguals) { totes = false; break; }
+    }
+    if (totes) return i + 2;
+  }
+  return 0;
+}
+
+/**
+ * Equips que pot veure aquest usuari. null vol dir tots; una llista buida,
+ * cap. El filtratge es fa AQUI, al servidor: si es fes al mobil, qualsevol
+ * podria canviar la peticio i veure els altres equips igualment.
+ */
+function equipsPermesos_(usuari) {
+  return (usuari && usuari.rol === 'director') ? null : ((usuari && usuari.equips) || []);
+}
+
+/* ------------------------------------------------------------------ *
+ *  Lectures                                                           *
+ * ------------------------------------------------------------------ */
+
+/**
+ * Els equips d'una jugadora. La columna admet mes d'un separat per comes
+ * ("U16, U17"): n'hi ha que entrenen amb dos equips i les han de veure els
+ * dos cossos tecnics. Amb un sol equip funciona igual que sempre.
+ */
+function equipsDe_(f) { return llista_(f.equip); }
+
+/** Que algun dels equips d'aquesta jugadora sigui a la llista. */
+function teAlgunEquip_(equips, permesos) {
+  for (var i = 0; i < equips.length; i++) {
+    if (permesos.indexOf(equips[i]) !== -1) return true;
+  }
+  return false;
+}
+
+function jugadores_(equip, nomesActives) {
+  return files_('jugadores')
+    .filter(function (f) { return text_(f.id) && text_(f.nom); })
+    .filter(function (f) { return !nomesActives || esSi_(f.activa); })
+    .filter(function (f) { return !equip || equipsDe_(f).indexOf(equip) !== -1; })
+    .map(function (f) {
+      return {
+        id: text_(f.id),
+        nom: text_(f.nom),
+        dorsal: text_(f.dorsal),
+        // 'equip' es el text tal com esta al full, per ensenyar-lo;
+        // 'equips' es la llista, per filtrar.
+        equip: text_(f.equip),
+        equips: equipsDe_(f),
+        activa: esSi_(f.activa),
+        // Nomes per a entrar_(): cap resposta de l'API l'ha de portar mai.
+        codi: text_(f.codi)
+      };
+    });
+}
+
+/**
+ * Registres del full. Amb 'desDe' (YYYY-MM-DD) nomes llegeix les files a
+ * partir d'aquella data: amb 75 jugadores el full arriba a unes 18.000 files
+ * per temporada i llegir-les totes per pintar una setmana no te sentit.
+ *
+ * Per trobar per on comencar es llegeix NOMES la columna de dates (una
+ * columna en comptes de setze) i es busca la primera fila que hi entra.
+ * Es busca de principi a fi a posta: si la cua d'un mobil puja un registre
+ * endarrerit, les files no queden perfectament ordenades, i parant al primer
+ * canvi ens deixariem files bones.
+ */
+function registresDesDe_(desDe) {
+  var sh = full_('registres');
+  var ultima = sh.getLastRow();
+  if (ultima < 2) return [];
+
+  var caps = capcalera_(sh);
+  var inici = 2;
+
+  if (desDe) {
+    var iData = caps.indexOf('data');
+    if (iData !== -1) {
+      var dates = sh.getRange(2, iData + 1, ultima - 1, 1).getValues();
+      inici = ultima + 1;
+      for (var i = 0; i < dates.length; i++) {
+        if (dataISO_(dates[i][0]) >= desDe) { inici = i + 2; break; }
+      }
+      if (inici > ultima) return [];
+    }
+  }
+
+  return sh.getRange(inici, 1, ultima - inici + 1, caps.length).getValues().map(function (fila) {
+    var o = {};
+    caps.forEach(function (nom, k) { if (nom) o[nom] = fila[k]; });
+    return o;
+  });
+}
+
+function registres_(desDe) {
+  return registresDesDe_(desDe)
+    .filter(function (f) { return text_(f.id_jugadora) && dataISO_(f.data); })
+    .map(function (f) {
+      return {
+        id: text_(f.id),
+        id_jugadora: text_(f.id_jugadora),
+        data: dataISO_(f.data),
+        moment: text_(f.moment),
+        son: num_(f.son),
+        fatiga: num_(f.fatiga),
+        anim: num_(f.anim),
+        te_molestia: esSi_(f.te_molestia),
+        zona_molestia: text_(f.zona_molestia),
+        dolor: num_(f.dolor),
+        limita: esSi_(f.limita),
+        valoracio: num_(f.valoracio),
+        duresa: num_(f.duresa),
+        tipus_sessio: text_(f.tipus_sessio),
+        minuts: num_(f.minuts),
+        carrega: num_(f.carrega) || 0,
+        comentari: text_(f.comentari),
+        motiu: text_(f.motiu),
+        timestamp: text_(f.timestamp)
+      };
+    });
+}
+
+/* ------------------------------------------------------------------ *
+ *  Escriptura de registres                                            *
+ * ------------------------------------------------------------------ */
+
+/**
+ * Una unica fila per jugadora, dia i moment ('abans', 'despres', 'partit').
+ * Si el mobil reenvia el mateix (cua offline, doble toc, dos dispositius),
+ * s'actualitza la fila que ja hi ha en comptes d'afegir-ne una de nova.
+ *
+ * De qui es el registre ho diu el CODI, no el mobil: aixi ningu pot enviar
+ * dades fent-se passar per una altra jugadora.
+ */
+function desaRegistre_(p, codi) {
+  var jug = jugadoraPerCodi_(codi);
+  if (!jug) return json_({ ok: false, error: 'CODI' });
+
+  var idJ = jug.id;
+  var data = dataISO_(p.data);
+  var moment = text_(p.moment);
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) return json_({ ok: false, error: 'Data no valida: ' + data });
+  if (['abans', 'despres', 'partit', 'baixa'].indexOf(moment) === -1) {
+    return json_({ ok: false, error: 'Moment no valid: ' + moment });
+  }
+
+  /* El motiu nomes val a la baixa. 'alta' es la fila que la tanca: es desa
+     com una baixa mes perque la clau del dia segueixi sent la mateixa i
+     perque l'ordre dels dies quedi al full, llegible. */
+  var motiu = (moment === 'baixa') ? text_(p.motiu).toLowerCase() : '';
+  if (moment === 'baixa' && ['lesio', 'malaltia', 'altres', 'alta'].indexOf(motiu) === -1) {
+    return json_({ ok: false, error: 'Motiu no valid: ' + motiu });
+  }
+
+  // La duresa arriba ja en escala 0-10 encara que la jugadora triï cares:
+  // canviar l'escala partiria la comparacio amb les setmanes velles.
+  var duresa = (moment === 'abans' || moment === 'baixa') ? '' : num_(p.duresa);
+  var tipus = (moment === 'despres') ? text_(p.tipus_sessio) : '';
+  var minuts = '';
+  var carrega = '';
+
+  if (moment === 'despres') {
+    minuts = tipus ? minutsDelTipus_(tipus) : num_(p.minuts);
+    if (minuts === '' || minuts === undefined) minuts = num_(p.minuts);
+    if (duresa !== '' && minuts !== '') carrega = duresa * minuts;
+  } else if (moment === 'partit') {
+    // Els minuts els posa l'entrenador, i poden arribar abans o despres
+    // que la jugadora contesti: si encara no hi son, la carrega queda en
+    // blanc i desaMinuts_() la reomple quan arribin.
+    minuts = minutsJugatsDe_(idJ, data);
+    if (duresa !== '' && minuts !== '') carrega = duresa * minuts;
+  }
+
+  var fila = {
+    id: text_(p.id) || Utilities.getUuid(),
+    id_jugadora: idJ,
+    nom_jugadora: jug.nom,
+    data: data,
+    moment: moment,
+    son: moment === 'abans' ? num_(p.son) : '',
+    fatiga: moment === 'abans' ? num_(p.fatiga) : '',
+    anim: moment === 'abans' ? num_(p.anim) : '',
+    te_molestia: (moment === 'abans' || moment === 'partit' || moment === 'baixa')
+                 ? siNo_(p.te_molestia) : '',
+    zona_molestia: text_(p.zona_molestia),
+    dolor: num_(p.dolor),
+    // Una baixa per lesio limita per definicio: si no, no seria una baixa.
+    limita: (moment === 'baixa' && motiu === 'lesio') ? 'si' : siNo_(p.limita),
+    valoracio: (moment === 'abans' || moment === 'baixa') ? '' : num_(p.valoracio),
+    duresa: duresa,
+    tipus_sessio: tipus,
+    minuts: minuts,
+    carrega: carrega,
+    comentari: text_(p.comentari),
+    motiu: motiu,
+    timestamp: text_(p.timestamp) || new Date().toISOString()
+  };
+
+  var sh = full_('registres');
+  var caps = capcalera_(sh);
+  var valors = caps.map(function (n) { return fila[n] === undefined ? '' : fila[n]; });
+
+  var nFila = trobaRegistre_(sh, caps, idJ, data, moment);
+  if (nFila) sh.getRange(nFila, 1, 1, caps.length).setValues([valors]);
+  else sh.getRange(sh.getLastRow() + 1, 1, 1, caps.length).setValues([valors]);
+
+  return json_({
+    ok: true,
+    data: { id: fila.id, carrega: carrega === '' ? null : carrega,
+            minuts: minuts === '' ? null : minuts, actualitzat: !!nFila }
+  });
+}
+
+/** Minuts que ha jugat una jugadora un dia, si l'entrenador ja els ha posat. */
+function minutsJugatsDe_(idJ, data) {
+  var total = '';
+  try {
+    files_('minuts').forEach(function (m) {
+      if (text_(m.id_jugadora) !== idJ || dataISO_(m.data) !== data) return;
+      var n = num_(m.minuts);
+      if (n === '') return;
+      // Si ha jugat amb dos equips el mateix dia, els minuts se sumen: la
+      // duresa que ha posat ella es la del dia sencer.
+      total = (total === '' ? 0 : total) + n;
+    });
+  } catch (err) { /* encara sense pestanya */ }
+  return total;
+}
+
+/* Files que es miren de cop abans de plantejar-se llegir el full sencer.
+   Amb 75 jugadores son unes 3 setmanes de registres. */
+var FINESTRA_FILES = 1500;
+
+function cercaRegistre_(sh, caps, primera, ultima, idJ, data, moment) {
+  if (ultima < primera) return 0;
+  var iJ = caps.indexOf('id_jugadora'), iD = caps.indexOf('data'), iM = caps.indexOf('moment');
+  var dades = sh.getRange(primera, 1, ultima - primera + 1, caps.length).getValues();
+  for (var i = 0; i < dades.length; i++) {
+    if (text_(dades[i][iJ]) === idJ && dataISO_(dades[i][iD]) === data && text_(dades[i][iM]) === moment) {
+      return i + primera;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Fila d'un registre, si ja hi es. Mira primer l'ultim tram del full, que es
+ * on cau tot el que s'escriu: un registre sempre es d'avui o de fa pocs dies.
+ * Nomes si no el troba I la data que busquem es mes antiga que aquell tram,
+ * llegeix la resta. Aixi el cas de cada dia costa el mateix tant si el full
+ * te 200 files com si en te 20.000, i no es perd mai la garantia d'una sola
+ * fila per jugadora, dia i moment.
+ */
+function trobaRegistre_(sh, caps, idJ, data, moment) {
+  var ultima = sh.getLastRow();
+  if (ultima < 2) return 0;
+
+  var inici = Math.max(2, ultima - FINESTRA_FILES + 1);
+  var trobat = cercaRegistre_(sh, caps, inici, ultima, idJ, data, moment);
+  if (trobat || inici === 2) return trobat;
+
+  // Queda full per mirar: nomes val la pena si el registre es anterior a
+  // la data mes antiga del tram que ja hem recorregut.
+  var iD = caps.indexOf('data');
+  var mesAntiga = '';
+  sh.getRange(inici, iD + 1, ultima - inici + 1, 1).getValues().forEach(function (f) {
+    var d = dataISO_(f[0]);
+    if (d && (!mesAntiga || d < mesAntiga)) mesAntiga = d;
+  });
+  if (mesAntiga && data >= mesAntiga) return 0;
+
+  return cercaRegistre_(sh, caps, 2, inici - 1, idJ, data, moment);
+}
+
+/* ------------------------------------------------------------------ *
+ *  Calculs de carrega                                                 *
+ * ------------------------------------------------------------------ */
+
+/** Suma de carregues d'una jugadora entre dues dates (incloses). */
+function carregaEntre_(regs, idJ, desDe, finsA) {
+  var t = 0, n = 0;
+  regs.forEach(function (r) {
+    if (r.id_jugadora !== idJ) return;
+    if (r.data < desDe || r.data > finsA) return;
+    if (r.moment !== 'despres' && r.moment !== 'partit') return;
+    n++;
+    t += Number(r.carrega) || 0;
+  });
+  return { total: t, sessions: n, hiHaDades: n > 0 };
+}
+
+/**
+ * Carrega de cada jugadora i cada setmana, en UNA sola passada pels
+ * registres. Abans, el panell demanava el ratio jugadora per jugadora i
+ * cada ratio recorria la llista sencera quatre vegades: amb 57 jugadores
+ * son 228 passades per pintar una setmana.
+ *
+ * Retorna { idJugadora: { dillunsISO: carrega } }.
+ */
+function carreguesPerSetmana_(regs) {
+  var index = {};
+  regs.forEach(function (r) {
+    // El partit compta com una sessio mes: la seva carrega surt de la
+    // duresa que posa la jugadora pels minuts que posa l'entrenador.
+    if (r.moment !== 'despres' && r.moment !== 'partit') return;
+    var dl = dillunsDe_(r.data);
+    if (!dl) return;
+    var meu = index[r.id_jugadora] || (index[r.id_jugadora] = {});
+    // Tambe el nombre de sessions: sense saber-lo, la ratio acaba mesurant
+    // quants formularis ha omplert i no quant ha entrenat.
+    if (!meu[dl]) meu[dl] = { total: 0, sessions: 0 };
+    meu[dl].total += (Number(r.carrega) || 0);
+    meu[dl].sessions++;
+  });
+  return index;
+}
+
+/** Dilluns de la setmana d'una data ISO, sempre en UTC. */
+function dillunsDe_(iso) {
+  if (!/^\d{4}-\d{2}-\d{2}/.test(iso)) return '';
+  var p = iso.split('-');
+  var d = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])));
+  return sumaDies_(iso, -((d.getUTCDay() + 6) % 7));
+}
+
+/**
+ * El mateix que ratioDe_, pero llegint de l'index. Una setmana que no hi
+ * consta es una setmana sense cap sessio registrada: no compta com a
+ * referencia, igual que abans.
+ */
+function ratioAmbIndex_(index, idJ, dilluns) {
+  var meu = index[idJ] || {};
+  var aquesta = meu[dilluns] || { total: 0, sessions: 0 };
+  var setmana = aquesta.total;
+
+  /* Les quatre setmanes han de tenir prou sessions registrades. Sense
+     aquesta condicio, una jugadora que passa d'un formulari a tres sembla
+     que hagi triplicat l'entrenament: surten salts de x20 que no existeixen. */
+  var finestra = [aquesta];
+  for (var k = 1; k <= 3; k++) {
+    finestra.push(meu[sumaDies_(dilluns, -7 * k)] || null);
+  }
+  var completes = finestra.every(function (x) {
+    return x && x.sessions >= MIN_SESSIONS_RATIO;
+  });
+  if (!completes) {
+    return { carrega_setmana: setmana, mitjana_previa: null, ratio: null,
+             motiu: 'li falten sessions registrades' };
+  }
+
+  var mitjana = (finestra[1].total + finestra[2].total + finestra[3].total) / 3;
+  return {
+    carrega_setmana: setmana,
+    mitjana_previa: Math.round(mitjana),
+    ratio: mitjana > 0 ? Math.round((setmana / mitjana) * 100) / 100 : null,
+    motiu: mitjana > 0 ? '' : 'sense carrega previa'
+  };
+}
+
+/**
+ * ratio = carrega d'aquesta setmana / mitjana de les 3 anteriors.
+ * Amb menys de 3 setmanes previes amb dades no es calcula: una sola
+ * setmana no es una referencia.
+ */
+function ratioDe_(regs, idJ, dilluns) {
+  var aquesta = carregaEntre_(regs, idJ, dilluns, sumaDies_(dilluns, 6));
+  var setmana = aquesta.total;
+
+  // La mateixa porta que el panell i que l'informe de l'equip tecnic.
+  var finestra = [aquesta], previes = [];
+  for (var k = 1; k <= 3; k++) {
+    var ini = sumaDies_(dilluns, -7 * k);
+    var r = carregaEntre_(regs, idJ, ini, sumaDies_(ini, 6));
+    finestra.push(r);
+    previes.push(r.total);
+  }
+  var completes = finestra.every(function (x) { return x.sessions >= MIN_SESSIONS_RATIO; });
+  if (!completes) {
+    return { carrega_setmana: setmana, mitjana_previa: null, ratio: null,
+             motiu: 'li falten sessions registrades' };
+  }
+  var mitjana = (previes[0] + previes[1] + previes[2]) / 3;
+  return {
+    carrega_setmana: setmana,
+    mitjana_previa: Math.round(mitjana),
+    ratio: mitjana > 0 ? Math.round((setmana / mitjana) * 100) / 100 : null,
+    motiu: mitjana > 0 ? '' : 'sense càrrega prèvia'
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ *  Les baixes                                                         *
+ * ------------------------------------------------------------------ */
+
+/* Dies a partir dels quals una baixa oberta es mes sospitosa que certa.
+   No la tanca: nomes fa que surti marcada, perque algu hi pensi. */
+var BAIXA_LLARGA = 14;
+
+/**
+ * Quins dies ha estat de baixa una jugadora, i si encara ho esta.
+ *
+ * Es calcula recorrent els dies en ordre, no mirant l'ultima fila: una
+ * jugadora pot declarar la baixa al mati i acabar entrenant a la tarda, i
+ * llavors aquell dia no es de baixa encara que la baixa segueixi oberta
+ * per als dies de despres.
+ *
+ * Entrenar tanca la baixa. Es a posta: val mes que es tanqui sola que no
+ * pas que quedi oberta perque ningu no se'n recorda.
+ */
+function baixesDe_(meus, desDe, finsA) {
+  var perDia = {};
+  meus.forEach(function (r) {
+    var d = text_(r.data);
+    if (!d || d < desDe || d > finsA) return;
+    if (!perDia[d]) perDia[d] = { baixa: null, alta: false, entreno: false };
+    var m = text_(r.moment);
+    if (m === 'baixa') {
+      if (text_(r.motiu).toLowerCase() === 'alta') perDia[d].alta = true;
+      else perDia[d].baixa = r;
+    } else if (m === 'abans' || m === 'despres' || m === 'partit') {
+      perDia[d].entreno = true;
+    }
+  });
+
+  var dies = {}, oberta = null;
+  var d = desDe;
+  /* Amb topall: si una data ve malament, sumaDies_() no avanca i el bucle
+     no sortiria mai. Penjaria el panell de tot l'equip per una sola cel.la
+     mal escrita. */
+  var voltes = 0;
+  while (d <= finsA && voltes++ < 400) {
+    var x = perDia[d];
+    if (x) {
+      if (x.alta || x.entreno) oberta = null;
+      if (x.baixa) {
+        /* Si el motiu ve buit es compta com a 'altres'. El motiu es el que
+           marca el dia, i amb un motiu buit tota la baixa desapareixia en
+           silenci: ni sortia a la llista ni es marcava el dia. */
+        oberta = { des: d, motiu: text_(x.baixa.motiu).toLowerCase() || 'altres',
+                   zona: text_(x.baixa.zona_molestia), dolor: num_(x.baixa.dolor) };
+      }
+      if (oberta && !x.entreno) dies[d] = oberta.motiu;
+    } else if (oberta) {
+      dies[d] = oberta.motiu;
+    }
+    d = sumaDies_(d, 1);
+  }
+  return { dies: dies, oberta: oberta };
+}
+
+
+/** Quants dies fa, comptant tots dos extrems. */
+function diesEntre_(desDe, finsA) {
+  var n = 0, d = desDe;
+  while (d < finsA && n < 400) { d = sumaDies_(d, 1); n++; }
+  return n;
+}
+
+
+/* ------------------------------------------------------------------ *
+ *  Que es fa amb una alerta                                            *
+ * ------------------------------------------------------------------ */
+
+/* Les alertes es calculen de zero cada cop que s'obre el panell, a partir
+   del que han contestat les jugadores. No son files: son el resultat d'una
+   suma. Per aixo, per poder dir "d'aquesta ja se n'ocupa algu", cal
+   guardar la DECISIO en un altre lloc, i aquest lloc es la pestanya
+   Alertes.
+
+   El model es el minim que fa falta: una fila cada cop que algu decideix
+   que es fa amb una jugadora. La targeta ensenya la decisio mes recent si
+   es de fa menys de dies_alerta_oberta. No hi ha estats oberts ni tancats,
+   perque no calen: si la jugadora deixa de tenir senyals, deixa de sortir
+   a la llista i la decisio s'oblida sola. */
+
+var OPCIONS_ALERTA = {
+  jo:    { nom: 'Ho gestiono jo',               fet: 'Ho gestiona',              correu: 'cap' },
+  coord: { nom: 'Parlar-ho amb el coordinador', fet: 'Avisat el coordinador',    correu: 'coordinador' }
+};
+
+
+function desaAlerta_(p, usuari) {
+  var idJ = text_(p.id_jugadora);
+  var opcio = text_(p.opcio);
+
+  if (!idJ) return json_({ ok: false, error: 'Falta la jugadora.' });
+  if (!OPCIONS_ALERTA[opcio]) return json_({ ok: false, error: 'Opcio no valida: ' + opcio });
+
+  // Nomes sobre jugadores que aquest usuari pot veure.
+  var j = jugadores_('', false).filter(function (x) { return x.id === idJ; })[0];
+  if (!j) return json_({ ok: false, error: 'No hi ha cap jugadora amb aquest id.' });
+  var permesos = equipsPermesos_(usuari);
+  if (permesos && !teAlgunEquip_(j.equips, permesos)) {
+    return json_({ ok: false, error: "Aquesta jugadora no es del teu equip." });
+  }
+
+  var conf = configuracio_();
+  var nota = text_(p.nota);
+  if (nota.length > 500) nota = nota.slice(0, 500);
+
+  var sh = full_('alertes');
+  var caps = capcalera_(sh);
+  var fila = {
+    id: Utilities.getUuid(),
+    data: avuiISO_(),
+    id_jugadora: idJ,
+    nom_jugadora: j.nom,
+    equip: j.equip,
+    opcio: opcio,
+    qui: usuari ? usuari.nom : '',
+    nota: nota,
+    senyals: text_(p.senyals).slice(0, 500),
+    timestamp: new Date().toISOString()
+  };
+  var valors = caps.map(function (c) { return fila[c] === undefined ? '' : fila[c]; });
+  sh.getRange(sh.getLastRow() + 1, 1, 1, caps.length).setValues([valors]);
+
+  /* El correu va DESPRES d'escriure la fila: si falla l'enviament, la
+     decisio ja ha quedat guardada i l'entrenador no l'ha de tornar a
+     prendre. Val mes un correu perdut que una decisio perduda. */
+  var avis = enviaCorreuAlerta_(fila);
+
+  return json_({ ok: true, data: {
+    id: fila.id, data: fila.data, opcio: opcio,
+    fet: OPCIONS_ALERTA[opcio].fet, qui: fila.qui,
+    nom: fila.nom_jugadora, equip: llista_(fila.equip).join(', '),
+    correu: avis,
+    /* Nomes si aquesta opcio avisa algu: si l'entrenador s'ho queda ell,
+       no hi ha res a dir-li a ningu. */
+    tel_coordinador: (OPCIONS_ALERTA[opcio].correu === 'cap') ? '' : text_(conf.tel_coordinador)
+  }});
+}
+
+
+/* Es pot enviar DES d'aquesta adreca?
+     'propi' -> es la del compte que executa: no cal dir res mes.
+     'alies' -> hi esta donada d'alta com a "send mail as" verificat.
+     ''      -> no es pot, i el correu sortira de l'adreca del compte.
+   Gmail nomes deixa posar un remitent que ja estigui verificat al compte:
+   no es pot escriure una adreca qualsevol i esperar que surti d'alla. */
+function remitentValid_(adreca) {
+  if (!adreca) return 'propi';
+  var propi = '';
+  try { propi = Session.getEffectiveUser().getEmail(); } catch (err) { propi = ''; }
+  if (propi && adreca.toLowerCase() === propi.toLowerCase()) return 'propi';
+  var alies = [];
+  try { alies = GmailApp.getAliases(); } catch (err) { alies = []; }
+  for (var i = 0; i < alies.length; i++) {
+    if (String(alies[i]).toLowerCase() === adreca.toLowerCase()) return 'alies';
+  }
+  return '';
+}
+
+
+/** Diu quines adreces pot fer servir aquest compte com a remitent i si la
+ *  que hi ha al Config val. S'executa a ma, no envia res. */
+function provaRemitent() {
+  var out = [];
+  var propi = '';
+  try { propi = Session.getEffectiveUser().getEmail(); } catch (err) { propi = '(no s\'ha pogut llegir)'; }
+  out.push("L'script s'executa com a: " + propi);
+
+  var alies = [];
+  try { alies = GmailApp.getAliases(); } catch (err) {
+    out.push("No s'han pogut llegir els alies: " + (err && err.message ? err.message : err));
+  }
+  out.push('Altres adreces donades d\'alta ("send mail as"): ' +
+           (alies.length ? alies.join(', ') : 'cap'));
+
+  var rem = text_(configuracio_().mail_remitent);
+  out.push('');
+  out.push("Al Config hi ha mail_remitent = " + (rem || '(buit)'));
+  var v = remitentValid_(rem);
+  if (v === 'propi') {
+    out.push('BE   Els correus sortiran d\'aquesta adreca.');
+  } else if (v === 'alies') {
+    out.push('BE   Es un alies verificat: els correus sortiran d\'aqui.');
+  } else {
+    out.push('MAL  Aquesta adreca NO esta donada d\'alta en aquest compte.');
+    out.push('     Els correus sortirien de ' + propi + '.');
+    out.push('     Per arreglar-ho: Gmail > Configuracio > Comptes i importacio >');
+    out.push('     "Envia un missatge com a" > Afegeix una altra adreca. Google hi');
+    out.push('     enviara un codi de verificacio que cal introduir.');
+  }
+  var respon = text_(configuracio_().mail_respondre_a);
+  out.push('');
+  out.push('Les respostes aniran a: ' + (respon || "(res posat: a l'adreca del compte)") +
+           (respon && v === 'alies' ? ' -- no cal, el remitent ja es el bo' : ''));
+  Logger.log(out.join('\n'));
+}
+
+
+/** Envia el correu si l'opcio en demana. Torna que ha passat, per poder-ho
+ *  dir a l'entrenador sense mentir-li. */
+function enviaCorreuAlerta_(fila) {
+  var o = OPCIONS_ALERTA[fila.opcio];
+  if (!o || o.correu === 'cap') return 'no en calia cap';
+
+  var conf = configuracio_();
+  var dest = [];
+  if (text_(conf.mail_coordinador)) dest.push(text_(conf.mail_coordinador));
+  if (!dest.length) return 'NO enviat: falta mail_coordinador al Config';
+
+  var assumpte = '[Promoció] ' + fila.nom_jugadora + ' — ' + o.nom;
+  var cos =
+    /* Els equips, separats amb coma i espai. Al full hi van sense espai
+       ("U13,U14") i al correu quedava atapeit. Qui dobla amb dos equips es
+       mes de la meitat del club, aixi que aixo surt sovint. */
+    fila.nom_jugadora + ' (' + llista_(fila.equip).join(', ') + ')\n' +
+    o.nom + '\n\n' +
+    (fila.senyals ? 'Que li passa:\n' + fila.senyals + '\n\n' : '') +
+    (fila.nota ? 'Nota de ' + fila.qui + ':\n' + fila.nota + '\n\n' : '') +
+    'Ho ha enviat ' + fila.qui + ' el ' + fila.data + '.\n\n' +
+    '--\nApp de carregues de promocio del Manresa CBF. Aquest correu s\'envia sol quan un ' +
+    'entrenador decideix que cal fer amb una alerta.';
+
+  /* El remitent. Si l'adreca del Config no esta verificada al compte, el
+     correu s'envia igualment des de l'adreca del compte: val mes que
+     arribi i que l'entrenador sapiga que ha sortit d'un altre lloc, que no
+     pas que no surti. */
+  var rem = text_(conf.mail_remitent);
+  var mena = remitentValid_(rem);
+  var opcions = {};
+  if (mena === 'alies') opcions.from = rem;
+  if (text_(conf.nom_remitent)) opcions.name = text_(conf.nom_remitent);
+  /* Si el remitent no pot ser el del club, almenys que les respostes hi
+     vagin. Sense aixo, contestar un avis enviaria el correu a la bustia
+     personal de qui te l'script, i alla no el llegeix el club. */
+  var respon = text_(conf.mail_respondre_a);
+  if (respon && mena !== 'alies') opcions.replyTo = respon;
+
+  try {
+    GmailApp.sendEmail(dest.join(','), assumpte, cos, opcions);
+    var quants = 'enviat a ' + dest.length + (dest.length === 1 ? ' adreca' : ' adreces');
+    if (rem && !mena) {
+      return quants + ', pero NO des de ' + rem + ' (no esta verificada: provaRemitent())';
+    }
+    return quants;
+  } catch (err) {
+    // No es llenca l'error: la fila ja hi es i el que s'ha decidit val.
+    return 'NO s\'ha pogut enviar (' + (err && err.message ? err.message : err) + ')';
+  }
+}
+
+
+/** La decisio mes recent de cada jugadora, si encara compta.
+ *  Clau: l'id de la jugadora. */
+function gestionsDAlertes_(dies) {
+  var out = {};
+  var limit = sumaDies_(avuiISO_(), -Math.abs(dies || 14));
+  try {
+    files_('alertes').forEach(function (f) {
+      var d = dataISO_(f.data);
+      if (!d || d < limit) return;
+      var idJ = text_(f.id_jugadora);
+      if (!idJ) return;
+      var o = OPCIONS_ALERTA[text_(f.opcio)];
+      // Es queda la mes recent; si empaten el dia, la ultima escrita.
+      if (out[idJ] && out[idJ].data > d) return;
+      out[idJ] = {
+        data: d,
+        opcio: text_(f.opcio),
+        fet: o ? o.fet : text_(f.opcio),
+        qui: text_(f.qui),
+        nota: text_(f.nota),
+        dies: diesEntre_(d, avuiISO_())
+      };
+    });
+  } catch (err) { /* encara sense pestanya */ }
+  return out;
+}
+
+/* Prova d'anada i tornada de desaAlerta_ i gestionsDAlertes_.
+   Escriu decisions de mentida sobre la PRIMERA jugadora del full, les
+   torna a llegir i DESPRES les esborra. No envia cap correu: fa servir
+   l'opcio 'jo', que per disseny no n'envia cap.
+
+   S'executa a ma des de l'editor. */
+function provaAlertes() {
+  var out = [];
+  var problemes = 0;
+  function diu(ok, t) { out.push((ok ? 'BE   ' : 'MAL  ') + t); if (!ok) problemes++; }
+
+  var posades = [];
+  try {
+    var jugs = jugadores_('', true);
+    if (!jugs.length) { Logger.log('MAL  No hi ha cap jugadora activa al full.'); return; }
+    var j = jugs[0];
+    var jo = { nom: 'Prova automatica', rol: 'director', equips: [] };
+
+    // ---- desar una decisio ----
+    var r = JSON.parse(desaAlerta_({
+      id_jugadora: j.id, opcio: 'jo', nota: 'Nota de prova, s\'esborra sola.',
+      senyals: 'Dolor que limita - prova'
+    }, jo).getContent());
+    diu(r.ok === true, 'desaAlerta_ ha anat be' + (r.ok ? '' : ': ' + r.error));
+    if (!r.ok) { Logger.log(out.join('\n')); return; }
+    posades.push(r.data.id);
+    diu(r.data.fet === 'Ho gestiona', 'text de l\'estat: ' + r.data.fet);
+    diu(r.data.correu === 'no en calia cap', 'correu: ' + r.data.correu);
+
+    // ---- tornar-la a llegir ----
+    var g = gestionsDAlertes_(14);
+    diu(!!g[j.id], 'la gestio hi es, per a ' + j.nom);
+    if (g[j.id]) {
+      diu(g[j.id].opcio === 'jo', '  opcio: ' + g[j.id].opcio);
+      diu(g[j.id].qui === 'Prova automatica', '  qui: ' + g[j.id].qui);
+      diu(g[j.id].dies === 0, '  dies: ' + g[j.id].dies + ' (esperat 0, es d\'avui)');
+    }
+
+    // ---- canviar de parer: mana la mes recent ----
+    var r2 = JSON.parse(desaAlerta_({
+      id_jugadora: j.id, opcio: 'coord', nota: '', senyals: 'prova 2'
+    }, jo).getContent());
+    diu(r2.ok === true, 'segona decisio desada');
+    if (r2.ok) {
+      posades.push(r2.data.id);
+      var g2 = gestionsDAlertes_(14);
+      diu(g2[j.id] && g2[j.id].opcio === 'coord',
+          'mana la mes recent: ' + (g2[j.id] ? g2[j.id].opcio : '?'));
+      diu(String(r2.data.correu).indexOf('enviat') === 0 ||
+          String(r2.data.correu).indexOf('NO enviat') === 0,
+          'intent de correu: ' + r2.data.correu);
+    }
+
+    // ---- la finestra de dies ----
+    var g0 = gestionsDAlertes_(0);
+    diu(!!g0[j.id], 'amb finestra 0 encara compta (es d\'avui)');
+
+    // ---- el que ha de rebutjar ----
+    var mal1 = JSON.parse(desaAlerta_({ id_jugadora: j.id, opcio: 'inventada' }, jo).getContent());
+    diu(mal1.ok === false, 'rebutja una opcio que no existeix');
+    var mal2 = JSON.parse(desaAlerta_({ id_jugadora: 'no-existeix', opcio: 'jo' }, jo).getContent());
+    diu(mal2.ok === false, 'rebutja una jugadora que no hi es');
+    var mal3 = JSON.parse(desaAlerta_({ id_jugadora: j.id, opcio: 'jo' },
+      { nom: 'D\'un altre equip', rol: 'entrenador', equips: ['~cap~'] }).getContent());
+    diu(mal3.ok === false, 'rebutja una jugadora que no es del seu equip');
+
+  } catch (err) {
+    diu(false, 'ha petat: ' + (err && err.message ? err.message : err));
+  }
+
+  // ---- netejar ----
+  try {
+    var fora = esborraAlertesDeProva_(posades);
+    out.push('');
+    out.push('Netejat: ' + fora + ' fila/es de prova de la pestanya Alertes.');
+  } catch (err2) {
+    out.push('');
+    out.push('ATENCIO: no he pogut esborrar les files de prova (' + err2 + ').');
+    problemes++;
+  }
+
+  out.push(problemes ? '>>> ' + problemes + ' cosa/es per mirar' : '>>> TOT BE');
+  Logger.log(out.join('\n'));
+}
+
+
+/** Treu de la pestanya Alertes les files que ha escrit la prova. */
+function esborraAlertesDeProva_(ids) {
+  if (!ids || !ids.length) return 0;
+  var sh = full_('alertes');
+  var caps = capcalera_(sh);
+  var iId = caps.indexOf('id');
+  if (iId === -1 || sh.getLastRow() < 2) return 0;
+  var dades = sh.getRange(2, iId + 1, sh.getLastRow() - 1, 1).getValues();
+  var fora = 0;
+  for (var i = dades.length - 1; i >= 0; i--) {
+    if (ids.indexOf(text_(dades[i][0])) !== -1) { sh.deleteRow(i + 2); fora++; }
+  }
+  return fora;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Panell del cos tecnic                                              *
+ * ------------------------------------------------------------------ */
+
+function getPanell_(equip, dilluns, usuari) {
+  var conf = configuracio_();
+  var llindar = num_(conf.llindar_carrega) || 1.3;
+  var diesEntreno = llista_(conf.dies_recordatori);
+  // La setmana que es mira i les 3 anteriors (pel ratio), amb un marge.
+  var regs = registres_(sumaDies_(dilluns, -28));
+  var indexCarregues = carreguesPerSetmana_(regs);
+  // Nomes les jugadores que aquest usuari pot veure. Un entrenador sense
+  // equips a la seva fila no en veu cap.
+  var permesos = equipsPermesos_(usuari);
+  var jugs = jugadores_(text_(equip), true).filter(function (j) {
+    return !permesos || teAlgunEquip_(j.equips, permesos);
+  });
+  var avui = avuiISO_();
+
+  var dies = [];
+  for (var i = 0; i < 7; i++) dies.push(sumaDies_(dilluns, i));
+
+  // Dies en que s'esperen respostes: els d'entrenament que ja han passat.
+  var diesEsperats = dies.filter(function (d) {
+    return (!diesEntreno.length || diesEntreno.indexOf(codiDia_(d)) !== -1) && d <= avui;
+  });
+
+  var alertes = [];
+  var sensResposta = [];
+  var baixes = [];
+  var rebuts = 0;
+  var esperats = 0;
+
+  var filesJug = jugs.map(function (j) {
+    var meus = regs.filter(function (r) { return r.id_jugadora === j.id; });
+    var perDia = {};
+    dies.forEach(function (d) { perDia[d] = { abans: null, despres: null, partit: null }; });
+
+    // Cada moment al seu lloc: abans, despres i partit. Barrejar-los feia que
+    // el registre del partit trepitges el d'abans d'aquell mateix dia.
+    meus.forEach(function (r) {
+      if (!perDia[r.data]) return;
+      if (r.moment === 'despres' || r.moment === 'partit') perDia[r.data][r.moment] = r;
+      // Nomes 'abans' va a abans. Abans aqui hi queia tot el que no fos
+      // despres ni partit, i amb les baixes aixo faria que un dia que no
+      // ha entrenat comptes com si hagues omplert el formulari.
+      else if (r.moment === 'abans') perDia[r.data].abans = r;
+    });
+
+    /* Les baixes es miren des de forca abans de la setmana que es veu (una
+       baixa oberta fa tres setmanes segueix valent) i fins avui encara que
+       s'estigui mirant una setmana passada, perque la llista de qui es de
+       baixa ha de dir com estan ARA. */
+    var fiBaixes = dies[6] > avui ? dies[6] : avui;
+    var b = baixesDe_(meus, sumaDies_(dilluns, -28), fiBaixes);
+    if (b.oberta && b.dies[avui]) {
+      baixes.push({
+        id_jugadora: j.id, jugadora: j.nom, equip: j.equip,
+        motiu: b.oberta.motiu, zona: b.oberta.zona,
+        dolor: b.oberta.dolor === '' ? null : b.oberta.dolor,
+        des: b.oberta.des, dies: diesEntre_(b.oberta.des, avui) + 1
+      });
+    }
+
+    /* Compliment. Els dies de baixa no es compten: una lesionada no ha
+       fallat, i fins ara sortia igual que qui passa de l'app. */
+    var meusDies = diesEsperats.filter(function (d) { return !b.dies[d]; });
+    var teuRebuts = 0;
+    meusDies.forEach(function (d) {
+      if (perDia[d].abans) teuRebuts++;
+      if (perDia[d].despres) teuRebuts++;
+    });
+    rebuts += teuRebuts;
+    esperats += meusDies.length * 2;
+    if (teuRebuts === 0 && meusDies.length) sensResposta.push(j.nom);
+
+    /* Alerta vermella: dolor que limita. Tambe al formulari del dia de
+       partit: si ho declara alla, abans no es mirava i no sortia res. */
+    dies.forEach(function (d) {
+      var a = (perDia[d].abans && perDia[d].abans.limita) ? perDia[d].abans
+            : ((perDia[d].partit && perDia[d].partit.limita) ? perDia[d].partit : null);
+      if (a && a.limita) {
+        alertes.push({
+          nivell: 'vermella',
+          jugadora: j.nom,
+          id_jugadora: j.id,
+          titol: 'Dolor que limita',
+          detall: (a.zona_molestia || 'zona sense indicar') +
+                  (a.dolor !== '' ? ' · dolor ' + a.dolor + '/10' : '') + ' · ' + d
+        });
+      }
+    });
+
+    // Alerta taronja: fatiga alta dos cops seguits.
+    // Compara respostes consecutives, NO dies consecutius del calendari:
+    // entrenant dilluns, dimecres i divendres no hi ha mai dos dies seguits
+    // amb resposta, i l'alerta no podria saltar mai.
+    var ambResposta = dies.filter(function (d) { return perDia[d].abans; });
+    for (var k = 1; k < ambResposta.length; k++) {
+      var ah = perDia[ambResposta[k - 1]].abans, av = perDia[ambResposta[k]].abans;
+      if (Number(ah.fatiga) >= 4 && Number(av.fatiga) >= 4) {
+        alertes.push({
+          nivell: 'taronja',
+          jugadora: j.nom,
+          id_jugadora: j.id,
+          titol: 'Fatiga sostinguda',
+          detall: 'cansament ' + ah.fatiga + ' i ' + av.fatiga + ' (' + ambResposta[k - 1] + ' i ' + ambResposta[k] + ')'
+        });
+        break;
+      }
+    }
+
+    var c = ratioAmbIndex_(indexCarregues, j.id, dilluns);
+    if (c.ratio !== null && c.ratio > llindar) {
+      alertes.push({
+        nivell: 'taronja',
+        jugadora: j.nom,
+        id_jugadora: j.id,
+        titol: 'Salt de càrrega',
+        detall: 'ratio ' + c.ratio + ' (llindar ' + llindar + ')'
+      });
+    }
+
+    var cel = dies.map(function (d) {
+      var a = perDia[d].abans, p = perDia[d].despres, pt = perDia[d].partit;
+
+      // La carrega del dia es tot el que ha fet: entrenament i partit.
+      var carrega = null;
+      if (p || pt) carrega = (p ? (Number(p.carrega) || 0) : 0) + (pt ? (Number(pt.carrega) || 0) : 0);
+
+      // La molestia pot venir del formulari d'abans o del de partit.
+      var mol = (a && a.te_molestia) ? a : ((pt && pt.te_molestia) ? pt : null);
+
+      /* El que ha escrit ella. Fins ara nomes es veia si aquell dia havia
+         declarat una molestia; la resta es quedava al full sense llegir. */
+      var comentaris = [];
+      [['abans', a], ['despres', p], ['partit', pt]].forEach(function (parell) {
+        var r = parell[1];
+        if (r && text_(r.comentari)) {
+          comentaris.push({ moment: parell[0], text: text_(r.comentari) });
+        }
+      });
+
+      return {
+        data: d,
+        carrega: carrega,
+        duresa: p ? p.duresa : (pt ? pt.duresa : null),
+        minuts: p ? p.minuts : (pt ? pt.minuts : null),
+        tipus_sessio: p ? p.tipus_sessio : '',
+        fatiga: a ? a.fatiga : null,
+        son: a ? a.son : null,
+        molestia: !!mol,
+        // La zona i el dolor viatgen amb la cel·la perque el panell pugui
+        // dir on fa mal sense haver d'obrir la fitxa de cada jugadora.
+        zona: mol ? mol.zona_molestia : '',
+        dolor: mol ? mol.dolor : null,
+        limita: !!((a && a.limita) || (pt && pt.limita)),
+        te_abans: !!a,
+        te_despres: !!p,
+        te_partit: !!pt,
+        /* El dia que era de baixa deixa de ser una casella buida. Buida vol
+           dir "no ha contestat", i no es el mateix que "no podia entrenar". */
+        baixa: b.dies[d] || '',
+        carrega_partit: pt ? (Number(pt.carrega) || 0) : null,
+        comentaris: comentaris
+      };
+    });
+
+    return {
+      id: j.id, nom: j.nom, dorsal: j.dorsal, equip: j.equip, equips: j.equips,
+      dies: cel,
+      carrega_setmana: c.carrega_setmana,
+      mitjana_previa: c.mitjana_previa,
+      ratio: c.ratio,
+      motiu_ratio: c.motiu
+    };
+  });
+
+  return json_({
+    ok: true,
+    data: {
+      setmana: dilluns,
+      usuari: usuari,
+      dies: dies,
+      dies_esperats: diesEsperats,
+      llindar: llindar,
+      equips: llista_(conf.equips),
+      jugadores: filesJug,
+      /* Qui es de baixa ara mateix, de la mes recent a la mes antiga. Les
+         que fa massa dies que duren van marcades: o encara hi son, o s'han
+         quedat obertes perque la jugadora no ha tornat a entrar. */
+      baixes: baixes.map(function (x) {
+        x.llarga = x.dies > BAIXA_LLARGA;
+        return x;
+      }).sort(function (x, y) { return x.des < y.des ? 1 : (x.des > y.des ? -1 : 0); }),
+      // Primer les vermelles: son les que demanen una decisio avui mateix.
+      alertes: alertes.sort(function (a, b) { return a.nivell === b.nivell ? 0 : (a.nivell === 'vermella' ? -1 : 1); }),
+      compliment: {
+        esperats: esperats,
+        rebuts: rebuts,
+        percentatge: esperats ? Math.round((rebuts / esperats) * 100) : null,
+        sense_resposta: sensResposta
+      },
+      /* Els entrenaments que l'entrenador ja ha entrat aquesta setmana,
+         perque el bloc d'avui sapiga si ja esta fet. */
+      entrenaments: entrenamentsDeLaSetmana_(permesos, dies[0], dies[6]),
+      /* Que s'ha decidit fer amb cada jugadora, perque la targeta pugui
+         dir "ja se n'ocupa algu" en comptes de tornar a cridar cada dia. */
+      gestions: gestionsDAlertes_(num_(conf.dies_alerta_oberta) || 14)
+    }
+  });
+}
+
+
+/** Els entrenaments entrats per l'entrenador entre dues dates, per dia.
+ *  equips null vol dir "tots" (el director). */
+function entrenamentsDeLaSetmana_(equips, desDe, finsA) {
+  var out = {};
+  try {
+    files_('sessions').forEach(function (f) {
+      if (text_(f.tipus) !== 'entrenament') return;
+      var equip = text_(f.equip);
+      if (equips && equips.indexOf(equip) === -1) return;
+      var d = dataISO_(f.data);
+      if (d < desDe || d > finsA) return;
+      out[d] = { id: text_(f.id), equip: equip, valoracio: num_(f.valoracio) };
+    });
+  } catch (err) { /* encara sense pestanya */ }
+  return out;
+}
+
+/** Serie historica d'una jugadora. Nomes amb pin_staff. */
+function getJugadoraStaff_(id, nSetmanes, usuari) {
+  id = text_(id);
+  var n = Math.min(Math.max(Number(nSetmanes) || 8, 1), 20);
+  var j = jugadores_('', false).filter(function (x) { return x.id === id; })[0];
+  if (!j) return json_({ ok: false, error: 'No hi ha cap jugadora amb aquest id.' });
+
+  // Sense aquesta comprovacio, un entrenador podria demanar la fitxa de
+  // qualsevol jugadora del club posant-hi l'id a ma.
+  var permesos = equipsPermesos_(usuari);
+  if (permesos && !teAlgunEquip_(j.equips, permesos)) {
+    return json_({ ok: false, error: "Aquesta jugadora no es d'un equip teu." });
+  }
+
+  var avui = avuiISO_();
+  var p = avui.split('-');
+  var d = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])));
+  var dilluns = sumaDies_(avui, -((d.getUTCDay() + 6) % 7));
+
+  // Les setmanes que es demanen i 3 mes, que son les que necessita el ratio.
+  // L'historial de molesties queda acotat a aquesta mateixa finestra.
+  var regs = registres_(sumaDies_(dilluns, -7 * (n + 3)))
+    .filter(function (r) { return r.id_jugadora === id; });
+
+  var setmanes = [];
+  for (var k = n - 1; k >= 0; k--) {
+    var ini = sumaDies_(dilluns, -7 * k);
+    var fi = sumaDies_(ini, 6);
+    var dins = regs.filter(function (r) { return r.data >= ini && r.data <= fi; });
+    var fat = dins.filter(function (r) { return r.moment === 'abans' && r.fatiga !== ''; });
+    var son = dins.filter(function (r) { return r.moment === 'abans' && r.son !== ''; });
+    var mitjana = function (arr, camp) {
+      if (!arr.length) return null;
+      var t = 0;
+      arr.forEach(function (r) { t += Number(r[camp]); });
+      return Math.round((t / arr.length) * 10) / 10;
+    };
+    var c = ratioDe_(regs, id, ini);
+    setmanes.push({
+      setmana: ini,
+      carrega: c.carrega_setmana,
+      ratio: c.ratio,
+      fatiga: mitjana(fat, 'fatiga'),
+      son: mitjana(son, 'son'),
+      sessions: dins.filter(function (r) { return r.moment === 'despres'; }).length
+    });
+  }
+
+  var molesties = regs
+    .filter(function (r) { return r.te_molestia; })
+    .sort(function (a, b) { return b.data.localeCompare(a.data); })
+    .slice(0, 30)
+    .map(function (r) {
+      return { data: r.data, zona: r.zona_molestia, dolor: r.dolor, limita: r.limita, comentari: r.comentari };
+    });
+
+  /* Tot el que ha escrit, amb molestia o sense. Es el lloc on una jugadora
+     pot dir una cosa important que no cap a cap casella. */
+  var comentaris = regs
+    .filter(function (r) { return text_(r.comentari); })
+    .sort(function (a, b) { return b.data.localeCompare(a.data); })
+    .slice(0, 30)
+    .map(function (r) {
+      return { data: r.data, moment: r.moment, text: text_(r.comentari),
+               te_molestia: !!r.te_molestia };
+    });
+
+  // Sense el codi: es el que fa servir per entrar i no ha de viatjar mai.
+  var fitxa = { id: j.id, nom: j.nom, dorsal: j.dorsal, equip: j.equip,
+                equips: j.equips, activa: j.activa };
+  return json_({ ok: true, data: { jugadora: fitxa, setmanes: setmanes,
+                                   molesties: molesties, comentaris: comentaris } });
+}
+
+/* ------------------------------------------------------------------ *
+ *  Entrada HTTP                                                       *
+ * ------------------------------------------------------------------ */
+
+function doGet() {
+  return ContentService
+    .createTextOutput('Promoció MCBF — servei intern. Cal fer servir l\'app.')
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+
+/**
+ * Una sola porta d'entrada.
+ *
+ * El pany (LockService) NOMES envolta les escriptures. Abans l'agafava tot,
+ * i obrir el panell —que son uns 7 segons— deixava clavades totes les
+ * jugadores que en aquell moment enviaven el seu registre. Amb 12 enviaments
+ * alhora, l'ultim trigava 28 segons i un es perdia per temps d'espera.
+ *
+ * Quan el pany no s'allibera a temps es retorna 'ocupat', que el mobil
+ * distingeix d'un error de debo: manté el registre a la cua i ho torna a
+ * provar sol una estona despres, sense dir res a la jugadora.
+ */
+/**
+ * Una sola porta d'entrada.
+ *
+ * El pany (LockService) NOMES envolta les escriptures. Abans l'agafava tot,
+ * i obrir el panell —que son uns 7 segons— deixava clavades totes les
+ * jugadores que en aquell moment enviaven el seu registre.
+ *
+ * Quan el pany no s'allibera a temps es retorna 'ocupat', que el mobil
+ * distingeix d'un error de debo: manté el registre a la cua i ho torna a
+ * provar sol una estona despres, sense dir res a la jugadora.
+ */
+function doPost(e) {
+  try {
+    var body = JSON.parse(e.postData.contents);
+    var action = text_(body.action);
+    var codi = text_(body.codi || body.pin_staff);
+
+    /* ---- Entrar: l'unica accio que no demana res previ ---- */
+    if (action === 'entrar') return entrar_(codi);
+
+    /* ---- El que escriu la jugadora ---- */
+    if (action === 'saveRegistre' || action === 'sync') {
+      var lock = LockService.getScriptLock();
+      try {
+        lock.waitLock(25000);
+      } catch (err) {
+        return json_({ ok: false, ocupat: true,
+                       error: 'El full esta ocupat. Es tornara a provar tot sol.' });
+      }
+      try {
+        if (action === 'saveRegistre') return desaRegistre_(body.payload || {}, codi);
+        return sync_(body.operacions, codi);
+      } finally {
+        lock.releaseLock();
+      }
+    }
+
+    /* ---- La resta demana ser del cos tecnic ---- */
+    var usuari = usuariPerCodi_(codi);
+    if (!usuari) return json_({ ok: false, error: 'CODI' });
+
+    if (action === 'saveSessio' || action === 'saveMinuts' || action === 'saveAlerta') {
+      var pany = LockService.getScriptLock();
+      try {
+        pany.waitLock(25000);
+      } catch (err) {
+        return json_({ ok: false, ocupat: true,
+                       error: 'El full esta ocupat. Torna-ho a provar.' });
+      }
+      try {
+        if (action === 'saveSessio') return desaSessio_(body.payload || {}, usuari);
+        if (action === 'saveAlerta') return desaAlerta_(body.payload || {}, usuari);
+        return desaMinuts_(body.payload || {}, usuari);
+      } finally {
+        pany.releaseLock();
+      }
+    }
+
+    switch (action) {
+      case 'getPanell':   return getPanell_(body.equip, dataISO_(body.setmana), usuari);
+      case 'getJugadora': return getJugadoraStaff_(body.id, body.n_setmanes, usuari);
+      case 'getPartit':   return getPartit_(dataISO_(body.data), text_(body.equip), usuari);
+      case 'getSessio':
+        return getSessio_(dataISO_(body.data), text_(body.equip), text_(body.tipus), usuari);
+      case 'getResumSessions':
+      case 'getResumPartits':
+        return getResumPartits_(text_(body.equip), body.n, usuari);
+      default:            return json_({ ok: false, error: 'Accio desconeguda: ' + action });
+    }
+  } catch (err) {
+    return json_({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+}
+
+/** Buida la cua d'un mobil: una sola espera de pany per a tots els registres. */
+function sync_(operacions, codi) {
+  var resultats = (operacions || []).map(function (op) {
+    var r;
+    try {
+      r = JSON.parse(desaRegistre_(op.payload || {}, codi).getContent());
+    } catch (err) {
+      r = { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+    return { opId: text_(op.opId), ok: !!r.ok, error: r.ok ? '' : (r.error || 'Error') };
+  });
+  return json_({ ok: true, data: { resultats: resultats } });
+}
+
+/**
+ * El resum de partits: qui juga i quants minuts, partit a partit.
+ *
+ * No hi ha ni rival ni resultat a posta. Aixo va de repartiment de minuts i
+ * de com ha anat el partit per dins, no de classificacio.
+ *
+ * Llegeix nomes 'Sessions' i 'Minuts'. Son pestanyes petites (una fila per
+ * partit, una per jugadora i partit) comparades amb 'Registres', i per aixo
+ * aquesta pantalla pot abastar tot el club sense la lentitud del panell.
+ */
+function getResumPartits_(equip, n, usuari) {
+  /* Nomes la direccio tecnica. Amagar el boto al mobil no serveix de res:
+     qualsevol amb un codi d'staff podria demanar-ho igualment. */
+  if (!usuari || usuari.rol !== 'director') {
+    return json_({ ok: false, error: "Aquest resum es nomes per a la direccio tecnica." });
+  }
+  var quants = Math.min(Math.max(num_(n) || 8, 1), 20);
+  var permesos = equipsPermesos_(usuari);
+  if (equip && permesos && permesos.indexOf(equip) === -1) {
+    return json_({ ok: false, error: "Aquest equip no es teu." });
+  }
+  var potVeure = function (e) {
+    if (!e) return false;
+    if (equip) return e === equip;
+    return !permesos || permesos.indexOf(e) !== -1;
+  };
+
+  /* Un partit es una data i un equip. Pot venir de 'Sessions' (l'entrenador
+     ha dit com ha anat) o nomes de 'Minuts' (nomes n'ha posat els minuts). */
+  var perEquip = {};
+  var entrenaments = {};   // equip -> { data -> sessio }
+
+  var apuntaEntreno = function (e, data, s) {
+    if (!potVeure(e) || !/^\d{4}-\d{2}-\d{2}$/.test(data)) return;
+    if (!entrenaments[e]) entrenaments[e] = {};
+    entrenaments[e][data] = { data: data, valoracio: num_(s.valoracio),
+                              objectiu: text_(s.objectiu), comentari: text_(s.comentari),
+                              responsable: text_(s.responsable) };
+  };
+
+  var apunta = function (e, data) {
+    if (!potVeure(e) || !/^\d{4}-\d{2}-\d{2}$/.test(data)) return null;
+    if (!perEquip[e]) perEquip[e] = { partits: {}, minuts: {}, noms: {} };
+    if (!perEquip[e].partits[data]) {
+      perEquip[e].partits[data] = { data: data, valoracio: null, comentari: '' };
+    }
+    return perEquip[e].partits[data];
+  };
+
+  try {
+    files_('sessions').forEach(function (s) {
+      var tipus = text_(s.tipus);
+      if (tipus === 'entrenament') {
+        apuntaEntreno(text_(s.equip), dataISO_(s.data), s);
+        return;
+      }
+      if (tipus !== 'partit') return;
+      var p = apunta(text_(s.equip), dataISO_(s.data));
+      if (!p) return;
+      p.valoracio = num_(s.valoracio);
+      p.comentari = text_(s.comentari);
+    });
+  } catch (err) { /* encara sense pestanya */ }
+
+  var filesMinuts = [];
+  try { filesMinuts = files_('minuts'); } catch (err) { filesMinuts = []; }
+  filesMinuts.forEach(function (m) {
+    var e = text_(m.equip), data = dataISO_(m.data), idJ = text_(m.id_jugadora);
+    if (!apunta(e, data) || !idJ) return;
+    perEquip[e].minuts[data + '|' + idJ] = {
+      tram: text_(m.tram),
+      minuts: num_(m.minuts) || (text_(m.tram) ? minutsDelTram_(text_(m.tram)) : 0)
+    };
+    if (text_(m.nom_jugadora)) perEquip[e].noms[idJ] = text_(m.nom_jugadora);
+  });
+
+  Object.keys(entrenaments).forEach(function (e) {
+    if (!perEquip[e]) perEquip[e] = { partits: {}, minuts: {}, noms: {} };
+  });
+  var equips = Object.keys(perEquip).sort();
+  var resultat = equips.map(function (e) {
+    var dades = perEquip[e];
+
+    /* Els ultims N, i despres en ordre cronologic: la graella es llegeix
+       d'esquerra a dreta com el calendari. */
+    var partits = Object.keys(dades.partits).sort().slice(-quants)
+      .map(function (d) { return dades.partits[d]; });
+
+    /* Les actives de la plantilla, mes qualsevol que hagi jugat i ja no hi
+       sigui: si ha jugat minuts, ha de sortir al resum d'aquells partits. */
+    var jugs = jugadores_(e, true).map(function (j) {
+      return { id: j.id, nom: j.nom, dorsal: j.dorsal };
+    });
+    var teJa = {};
+    jugs.forEach(function (j) { teJa[j.id] = true; });
+    partits.forEach(function (p) {
+      Object.keys(dades.noms).forEach(function (idJ) {
+        if (teJa[idJ] || !dades.minuts[p.data + '|' + idJ]) return;
+        teJa[idJ] = true;
+        jugs.push({ id: idJ, nom: dades.noms[idJ], dorsal: '' });
+      });
+    });
+
+    var maxim = 0;
+    var files = jugs.map(function (j) {
+      var total = 0, jugats = 0;
+      var cel = partits.map(function (p) {
+        var m = dades.minuts[p.data + '|' + j.id];
+        if (!m || !m.minuts) return null;
+        total += m.minuts;
+        jugats++;
+        if (m.minuts > maxim) maxim = m.minuts;
+        return { tram: m.tram, minuts: m.minuts };
+      });
+      return { id: j.id, nom: j.nom, dorsal: j.dorsal, minuts: cel,
+               total: total, jugats: jugats };
+    });
+
+    /* De mes a menys minuts: el que es vol veure d'un cop d'ull es qui es
+       queda a baix de tot, no l'ordre dels dorsals. */
+    files.sort(function (a, b) { return b.total - a.total || a.nom.localeCompare(b.nom); });
+
+    /* Els ultims entrenaments, en ordre cronologic com els partits. */
+    var seus = entrenaments[e] || {};
+    var entrenos = Object.keys(seus).sort().slice(-quants).map(function (d) { return seus[d]; });
+
+    return { equip: e, partits: partits, jugadores: files, maxim: maxim,
+             entrenaments: entrenos };
+  });
+
+  return json_({ ok: true, data: { equips: resultat, n: quants } });
+}
+
+/**
+ * El que l'entrenador ja va desar d'aquell dia, per poder-ho corregir en
+ * comptes de tornar a comencar. La pantalla de partit ja ho feia; la
+ * d'entrenament es quedava en blanc i no es podia ni repassar.
+ */
+function getSessio_(data, equip, tipus, usuari) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) return json_({ ok: false, error: 'Data no valida.' });
+  if (tipus !== 'partit' && tipus !== 'entrenament') {
+    return json_({ ok: false, error: 'Tipus no valid.' });
+  }
+  var permesos = equipsPermesos_(usuari);
+  if (permesos && permesos.indexOf(equip) === -1) {
+    return json_({ ok: false, error: "Aquest equip no es teu." });
+  }
+
+  var sessio = null;
+  try {
+    files_('sessions').forEach(function (f) {
+      if (dataISO_(f.data) === data && text_(f.equip) === equip && text_(f.tipus) === tipus) {
+        sessio = { valoracio: num_(f.valoracio), objectiu: esSi_(f.objectiu),
+                   te_objectiu: text_(f.objectiu) !== '', comentari: text_(f.comentari),
+                   responsable: text_(f.responsable) };
+      }
+    });
+  } catch (err) { /* encara sense pestanya */ }
+
+  return json_({ ok: true, data: { data: data, equip: equip, tipus: tipus, sessio: sessio } });
+}
+
+/**
+ * El que l'entrenador necessita per a la pantalla de partit d'un dia: les
+ * seves jugadores i els minuts que ja hi hagi posats, per poder corregir-los
+ * en comptes de tornar a començar.
+ */
+function getPartit_(data, equip, usuari) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) return json_({ ok: false, error: 'Data no valida.' });
+  var permesos = equipsPermesos_(usuari);
+  if (permesos && permesos.indexOf(equip) === -1) {
+    return json_({ ok: false, error: "Aquest equip no es teu." });
+  }
+
+  var jugs = jugadores_(equip, true).map(function (j) {
+    return { id: j.id, nom: j.nom, dorsal: j.dorsal, equip: j.equip };
+  });
+
+  // Nomes els d'aquest equip: si no, a l'entrenador del U16 li sortirien ja
+  // posats els minuts que hagues desat el del U17.
+  var trams = {};
+  try {
+    files_('minuts').forEach(function (m) {
+      if (dataISO_(m.data) === data && text_(m.equip) === equip) {
+        trams[text_(m.id_jugadora)] = text_(m.tram);
+      }
+    });
+  } catch (err) { /* encara sense pestanya */ }
+
+  var sessio = null;
+  try {
+    files_('sessions').forEach(function (s) {
+      if (dataISO_(s.data) === data && text_(s.equip) === equip && text_(s.tipus) === 'partit') {
+        sessio = { valoracio: num_(s.valoracio), comentari: text_(s.comentari) };
+      }
+    });
+  } catch (err) { /* encara sense pestanya */ }
+
+  return json_({ ok: true, data: { data: data, equip: equip, jugadores: jugs,
+                                   trams: trams, sessio: sessio, llista_trams: TRAMS_MINUTS } });
+}
